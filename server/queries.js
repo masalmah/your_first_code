@@ -39,7 +39,7 @@ export function alerts(db, loc, limit = 1000) {
 
 export function movements(db, user, q, limit = 300) {
   const [from, to] = range(q);
-  const rows = db.prepare(`SELECT m.id, m.ts, m.type, m.qty, m.unit_cost, m.ref, m.note, l.name AS location, p.name, p.unit, u.username
+  const rows = db.prepare(`SELECT m.id, m.ts, m.type, m.qty, m.unit_cost, m.amount, m.ref, m.note, l.name AS location, p.name, p.unit, u.username
     FROM movements m JOIN locations l ON l.id=m.location_id JOIN products p ON p.id=m.product_id JOIN users u ON u.id=m.user_id
     WHERE (?1=0 OR m.location_id=?1) AND (?2='' OR m.type=?2) AND (?3=0 OR m.product_id=?3)
       AND date(m.ts,'localtime') BETWEEN ?4 AND ?5
@@ -53,18 +53,21 @@ export function dashboard(db, user, q) {
   // على مستوى الشركة نعدّ الشراء والبيع فقط؛ التحويل الداخلي ليس وارداً ولا منصرفاً
   const IN = loc ? "('purchase','transfer_in')" : "('purchase')";
   const OUT = loc ? "('sale','return','transfer_out')" : "('sale','return')";
+  // نجمع القيمة لا الكمية: لا معنى لجمع كيلوغرامات مع قطع. المحل يراها بسعر البيع لأن التكلفة سرّية
+  const base = user.role === 'admin' ? 'unit_cost' : 'unit_price';
+  const worth = `ROUND(qty*1.0*${base}/1000)`;
   const months = db.prepare(`WITH RECURSIVE m(d,n) AS (
       SELECT date('now','localtime','start of month','-5 months'),0 UNION ALL SELECT date(d,'+1 month'),n+1 FROM m WHERE n<5),
     agg AS (SELECT strftime('%Y-%m',ts,'localtime') ym,
-        SUM(CASE WHEN type IN ${IN} THEN qty ELSE 0 END) i, -SUM(CASE WHEN type IN ${OUT} THEN qty ELSE 0 END) o
+        SUM(CASE WHEN type IN ${IN} THEN ${worth} ELSE 0 END) i, -SUM(CASE WHEN type IN ${OUT} THEN ${worth} ELSE 0 END) o
       FROM movements WHERE (?1=0 OR location_id=?1) AND ts >= datetime('now','-7 months') GROUP BY ym)
     SELECT strftime('%Y-%m',d) AS month, COALESCE(i,0) AS incoming, COALESCE(o,0) AS outgoing
     FROM m LEFT JOIN agg ON ym=strftime('%Y-%m',d) ORDER BY d`).all(loc);
   const col = user.role === 'admin' ? 'p.cost' : 'p.price';
-  const value = db.prepare(`SELECT COALESCE(SUM(s.qty*${col}),0) v FROM stock s JOIN products p ON p.id=s.product_id WHERE (?1=0 OR s.location_id=?1)`).get(loc).v;
-  const transit = db.prepare(`SELECT COALESCE(SUM(i.shipped*${col}),0) v FROM order_items i JOIN orders o ON o.id=i.order_id
+  const value = db.prepare(`SELECT COALESCE(SUM(ROUND(s.qty*1.0*${col}/1000)),0) v FROM stock s JOIN products p ON p.id=s.product_id WHERE (?1=0 OR s.location_id=?1)`).get(loc).v;
+  const transit = db.prepare(`SELECT COALESCE(SUM(ROUND(i.shipped*1.0*${col}/1000)),0) v FROM order_items i JOIN orders o ON o.id=i.order_id
     JOIN products p ON p.id=i.product_id WHERE o.status='shipped' AND (?1=0 OR o.location_id=?1)`).get(loc).v;
-  const today = db.prepare(`SELECT -COALESCE(SUM(qty*unit_price),0) v, COUNT(DISTINCT CASE WHEN type='sale' THEN ref END) n
+  const today = db.prepare(`SELECT COALESCE(SUM(amount),0) v, COUNT(DISTINCT CASE WHEN type='sale' THEN ref END) n
     FROM movements WHERE type IN ('sale','return') AND (?1=0 OR location_id=?1) AND date(ts,'localtime')=date('now','localtime')`).get(loc);
   const health = db.prepare(`SELECT COUNT(*) total, COALESCE(SUM(CASE WHEN ${LOW} THEN 1 ELSE 0 END),0) low
     FROM stock s JOIN products p ON p.id=s.product_id WHERE p.active=1 AND (?1=0 OR s.location_id=?1)`).get(loc);
@@ -80,8 +83,8 @@ export function dashboard(db, user, q) {
 export function reports(db, user, q) {
   const [from, to] = range(q);
   const loc = scope(user, q);
-  const sum = `-COALESCE(SUM(m.qty),0) AS qty, -COALESCE(SUM(m.qty*m.unit_price),0) AS revenue,
-    -COALESCE(SUM(m.qty*(m.unit_price-m.unit_cost)),0) AS profit`;
+  const sum = `-COALESCE(SUM(m.qty),0) AS qty, COALESCE(SUM(m.amount),0) AS revenue,
+    COALESCE(SUM(m.amount+ROUND(m.qty*1.0*m.unit_cost/1000)),0) AS profit`;
   const cond = "m.type IN ('sale','return') AND date(m.ts,'localtime') BETWEEN ?1 AND ?2";
   const strip = (rows) => (user.role === 'admin' ? rows : rows.map(({ profit, ...r }) => r));
   return {
@@ -94,7 +97,7 @@ export function reports(db, user, q) {
 }
 
 export const orders = (db, user, q) => db.prepare(`SELECT o.id, o.status, o.created, o.note, l.name AS location, COUNT(*) AS lines,
-    SUM(i.requested) AS requested, SUM(i.shipped) AS shipped, SUM(i.received) AS received
+    SUM(i.received < i.shipped) AS short
   FROM orders o JOIN locations l ON l.id=o.location_id JOIN order_items i ON i.order_id=o.id
   WHERE (?1=0 OR o.location_id=?1) GROUP BY o.id
   ORDER BY CASE o.status WHEN 'pending' THEN 0 WHEN 'shipped' THEN 1 ELSE 2 END, o.id DESC LIMIT 300`).all(scope(user, q));
@@ -106,7 +109,7 @@ export const waiting = (db, user) => (user.role === 'admin'
 
 export const sales = (db, user, q) => {
   const [from, to] = range(q);
-  return db.prepare(`SELECT s.id, s.ts, s.total, l.name AS location, SUM(i.qty) AS qty, SUM(i.returned*i.price) AS refunded
+  return db.prepare(`SELECT s.id, s.ts, s.total, l.name AS location, COUNT(*) AS lines, SUM(i.refunded) AS refunded
     FROM sales s JOIN locations l ON l.id=s.location_id JOIN sale_items i ON i.sale_id=s.id
     WHERE (?1=0 OR s.location_id=?1) AND date(s.ts,'localtime') BETWEEN ?2 AND ?3
     GROUP BY s.id ORDER BY s.ts DESC, s.id DESC LIMIT 300`).all(scope(user, q), from, to);

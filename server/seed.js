@@ -39,10 +39,12 @@ export function demo(db) {
     ['سائل تبريد', 'تبريد', 'عبوة', 3, 5], ['مبرد', 'تبريد', 'قطعة', 32, 48],
     ['بطارية 70 أمبير', 'كهرباء', 'قطعة', 38, 55], ['شمعات إشعال', 'كهرباء', 'طقم', 6, 10], ['لمبة أمامية', 'كهرباء', 'قطعة', 1.5, 3],
     ['مساحات زجاج', 'إكسسوارات', 'زوج', 3, 6], ['معطر سيارة', 'إكسسوارات', 'قطعة', 0.75, 1.75],
-  ].forEach(([name, category, unit, cost, price], i) => svc.createProduct(db, {
-    sku: String(62510000 + i), name, category, unit, cost: cost * 1000, price: price * 1000, min_warehouse: 120, min_shop: 8,
+    ['زيت محرك سائب', 'زيوت', 'لتر', 3.2, 5.25, true], ['شحم', 'زيوت', 'كيلوغرام', 2.4, 4.5, true], ['خرطوم مياه', 'تبريد', 'متر', 1.1, 2.25, true],
+  ].forEach(([name, category, unit, cost, price, fractional = false], i) => svc.createProduct(db, {
+    sku: String(62510000 + i), name, category, unit, cost: cost * 1000, price: price * 1000, fractional, min_warehouse: 120000, min_shop: 8000,
   }));
-  const ids = db.prepare('SELECT id FROM products').all().map((p) => p.id);
+  const products = db.prepare('SELECT id, fractional FROM products').all();
+  const ids = products.map((p) => p.id);
   const all = (o) => svc.getOrder(db, admin, o).items;
   const DAYS = 140;
   for (let d = DAYS; d >= 0; d--) {
@@ -51,10 +53,10 @@ export function demo(db) {
       if (d) { t.setDate(t.getDate() - d); t.setHours(h, rnd(0, 59), 0, 0); } else t.setMinutes(t.getMinutes() - (30 - h));
       return t.toISOString();
     };
-    if (d % 30 === 20) svc.purchase(db, admin, { supplier: rnd(0, 1) ? 'شركة التوريدات الأولى' : 'مؤسسة قطع الغيار', items: ids.map((product_id) => ({ product_id, qty: rnd(330, 520), cost: db.prepare('SELECT cost FROM products WHERE id=?').get(product_id).cost })) }, at(8));
+    if (d % 30 === 20) svc.purchase(db, admin, { supplier: rnd(0, 1) ? 'شركة التوريدات الأولى' : 'مؤسسة قطع الغيار', items: ids.map((product_id) => ({ product_id, qty: rnd(330, 520) * 1000, cost: db.prepare('SELECT cost FROM products WHERE id=?').get(product_id).cost })) }, at(8));
     for (const [n, u] of shops.entries()) {
       if (d % 10 === 0 && d) {
-        const { id } = svc.createOrder(db, u, { items: ids.map((product_id) => ({ product_id, qty: rnd(8, 16) })) }, at(9));
+        const { id } = svc.createOrder(db, u, { items: ids.map((product_id) => ({ product_id, qty: rnd(8, 16) * 1000 })) }, at(9));
         const have = all(id).map((i) => ({ product_id: i.product_id, qty: Math.min(i.requested, i.available) }));
         if (have.some((i) => i.qty)) {
           svc.shipOrder(db, admin, id, { items: have }, at(10));
@@ -62,14 +64,14 @@ export function demo(db) {
         } else svc.closeOrder(db, admin, id);
       }
       for (let k = rnd(1, 3) + (n < 3 ? 1 : 0); k > 0; k--) {
-        const pid = ids[rnd(0, ids.length - 1)];
+        const { id: pid, fractional } = products[rnd(0, products.length - 1)];
         const q = db.prepare('SELECT qty FROM stock WHERE location_id=? AND product_id=?').get(u.location_id, pid)?.qty ?? 0;
-        const qty = Math.min(q, rnd(1, 7));
+        const qty = Math.min(q, fractional ? rnd(5, 140) * 50 : rnd(1, 7) * 1000);
         if (qty) svc.sell(db, u, { items: [{ product_id: pid, qty }] }, at(rnd(13, 20)));
       }
     }
   }
-  svc.createOrder(db, shops[1], { note: 'مطلوب قبل نهاية الأسبوع', items: ids.slice(0, 4).map((product_id) => ({ product_id, qty: 12 })) });
-  const { id } = svc.createOrder(db, shops[0], { items: ids.slice(4, 7).map((product_id) => ({ product_id, qty: 10 })) });
-  svc.shipOrder(db, admin, id, { items: all(id).map((i) => ({ product_id: i.product_id, qty: 10 })) });
+  svc.createOrder(db, shops[1], { note: 'مطلوب قبل نهاية الأسبوع', items: ids.slice(0, 4).map((product_id) => ({ product_id, qty: 12000 })) });
+  const { id } = svc.createOrder(db, shops[0], { items: ids.slice(4, 7).map((product_id) => ({ product_id, qty: 10000 })) });
+  svc.shipOrder(db, admin, id, { items: all(id).map((i) => ({ product_id: i.product_id, qty: 10000 })) });
 }

@@ -1,10 +1,11 @@
 import { DatabaseSync } from 'node:sqlite';
-import { mkdirSync } from 'node:fs';
+import { existsSync, mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
 
 export const WAREHOUSE = 1;
 
-// المبالغ مخزّنة أعداداً صحيحة بأجزاء الألف من العملة لتفادي أخطاء الكسور العشرية.
+// المبالغ والكميات مخزّنة أعداداً صحيحة بأجزاء الألف (1.5 كيلوغرام = 1500) لتفادي أخطاء الكسور العشرية.
+// unit_cost و unit_price و price و cost هي للوحدة الكاملة.
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS locations (
@@ -31,6 +32,7 @@ CREATE TABLE IF NOT EXISTS products (
   name TEXT NOT NULL,
   category TEXT NOT NULL,
   unit TEXT NOT NULL,
+  fractional INTEGER NOT NULL DEFAULT 0,
   cost INTEGER NOT NULL CHECK (cost >= 0),
   price INTEGER NOT NULL CHECK (price >= 0),
   min_warehouse INTEGER NOT NULL DEFAULT 0 CHECK (min_warehouse >= 0),
@@ -52,6 +54,7 @@ CREATE TABLE IF NOT EXISTS movements (
   qty INTEGER NOT NULL,
   unit_cost INTEGER NOT NULL,
   unit_price INTEGER NOT NULL,
+  amount INTEGER NOT NULL DEFAULT 0,
   ref TEXT NOT NULL DEFAULT '',
   note TEXT NOT NULL DEFAULT '',
   user_id INTEGER NOT NULL REFERENCES users(id)
@@ -98,15 +101,36 @@ CREATE TABLE IF NOT EXISTS sale_items (
   returned INTEGER NOT NULL DEFAULT 0 CHECK (returned >= 0 AND returned <= qty),
   price INTEGER NOT NULL,
   cost INTEGER NOT NULL,
+  amount INTEGER NOT NULL DEFAULT 0,
+  refunded INTEGER NOT NULL DEFAULT 0,
   PRIMARY KEY (sale_id, product_id)
 ) WITHOUT ROWID;
 `;
+
+/** النسخة 0 كانت تخزّن الكميات أعداداً كاملة؛ نحوّلها إلى أجزاء الألف بعد حفظ نسخة احتياطية. */
+function migrate(db, path) {
+  if (db.prepare('PRAGMA user_version').get().user_version >= 1) return;
+  const bak = `${path}.v0.bak`;
+  if (path !== ':memory:' && !existsSync(bak)) db.prepare('VACUUM INTO ?').run(bak);
+  tx(db, () => db.exec(`
+    ALTER TABLE products ADD COLUMN fractional INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE movements ADD COLUMN amount INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE sale_items ADD COLUMN amount INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE sale_items ADD COLUMN refunded INTEGER NOT NULL DEFAULT 0;
+    UPDATE movements SET amount = CASE WHEN type IN ('sale','return') THEN -qty*unit_price ELSE 0 END, qty = qty*1000;
+    UPDATE sale_items SET amount = qty*price, refunded = returned*price, qty = qty*1000, returned = returned*1000;
+    UPDATE products SET min_warehouse = min_warehouse*1000, min_shop = min_shop*1000;
+    UPDATE stock SET qty = qty*1000;
+    UPDATE order_items SET requested = requested*1000, shipped = shipped*1000, received = received*1000;
+    PRAGMA user_version=1;`));
+}
 
 export function openDb(path) {
   if (path !== ':memory:') mkdirSync(dirname(path), { recursive: true });
   const db = new DatabaseSync(path);
   db.exec('PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;');
-  db.exec(SCHEMA);
+  if (db.prepare("SELECT 1 FROM sqlite_master WHERE name='products'").get()) migrate(db, path);
+  else db.exec(`${SCHEMA} PRAGMA user_version=1;`);
   return db;
 }
 

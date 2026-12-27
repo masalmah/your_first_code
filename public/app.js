@@ -11,6 +11,9 @@ const root = $('#root'), dialog = $('#dialog'), toastEl = $('#toast'), tip = $('
 const nf = new Intl.NumberFormat('en-US');
 const mf = new Intl.NumberFormat('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 3 });
 const n = (v) => h`<span class="num">${nf.format(v ?? 0)}</span>`;
+const qf = new Intl.NumberFormat('en-US', { maximumFractionDigits: 3 });
+/** الكميات والمبالغ تصل من الخادم بأجزاء الألف. */
+const qty = (v, unit) => h`<span class="num">${qf.format((v ?? 0) / 1000)}</span>${unit && h` <span class="muted">${unit}</span>`}`;
 const money = (v) => h`<span class="num">${mf.format((v ?? 0) / 1000)}</span>`;
 const cur = () => S.settings.currency;
 const pad = (x) => String(x).padStart(2, '0');
@@ -18,8 +21,16 @@ const ymd = (d) => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate(
 const when = (ts) => { const d = new Date(ts); return h`<span class="num">${ymd(d)} ${pad(d.getHours())}:${pad(d.getMinutes())}</span>`; };
 const daysAgo = (k) => { const d = new Date(); d.setDate(d.getDate() - k); return ymd(d); };
 const digits = (s) => String(s).replace(/[٠-٩]/g, (c) => c.charCodeAt(0) - 1632).replace(/٫/g, '.').trim();
-const toInt = (s) => (/^\d+$/.test(digits(s)) ? Number(digits(s)) : NaN);
 const toMilli = (s) => (/^\d+(\.\d{1,3})?$/.test(digits(s)) ? Math.round(Number(digits(s)) * 1000) : NaN);
+const toQty = (s, p) => { const v = toMilli(s); return !p.fractional && v % 1000 ? NaN : v; };
+const badQty = (p) => new Error(p.fractional ? `أدخل كمية صحيحة لـ «${p.name}»، بثلاث منازل عشرية على الأكثر` : `«${p.name}» يُحسب بالعدد الصحيح (${p.unit})`);
+/** مطابقة لدالة الخادم في server/service.js */
+const lineAmount = (q, price) => (q % 1000 === 0 ? (q / 1000) * price : Math.round((q * price) / 1e4) * 10);
+/** يقرأ كميات نموذج أسماء حقوله أرقام الأصناف. */
+const readQtys = (f, items) => items.filter((i) => i.product_id in f).map((i) => {
+  const v = toQty(f[i.product_id], i); if (Number.isNaN(v)) throw badQty(i);
+  return { product_id: i.product_id, qty: v };
+});
 
 let toastTimer;
 function toast(msg, bad) {
@@ -131,12 +142,12 @@ const MONTHS = ['يناير', 'فبراير', 'مارس', 'أبريل', 'ماي�
 const PALETTE = ['#257de0', '#f47230', '#00b894', '#f2a600', '#ee7fac'];
 function niceMax(v) { const p = 10 ** Math.floor(Math.log10(Math.max(v, 4))); return [1, 2, 4, 5, 8, 10].find((k) => k * p >= v) * p; }
 function monthChart(months) {
-  const W = 520, H = 240, L = 46, B = 28, T = 22, max = niceMax(Math.max(4, ...months.flatMap((m) => [m.incoming, m.outgoing])));
+  const W = 520, H = 240, L = 60, B = 28, T = 22, max = niceMax(Math.max(4, ...months.flatMap((m) => [m.incoming, m.outgoing])));
   const y = (v) => T + (H - B - T) * (1 - Math.max(0, v) / max), slot = (W - L) / months.length, bw = 22;
   const col = (x, v, c) => { const top = y(v), r = Math.min(4, H - B - top); return v > 0 && h`<path fill="${c}" d="M${x} ${H - B}V${top + r}q0 ${-r} ${r} ${-r}h${bw - 2 * r}q${r} 0 ${r} ${r}V${H - B}z"/>`; };
   const last = months.length - 1;
   return h`<div class="legend"><span><i style="background:${PALETTE[0]}"></i>وارد</span><span><i style="background:${PALETTE[1]}"></i>منصرف</span></div>
-  <svg class="chart" viewBox="0 0 ${W} ${H}" role="img" aria-label="الوارد والمنصرف بالوحدات خلال آخر ستة أشهر">
+  <svg class="chart" viewBox="0 0 ${W} ${H}" role="img" aria-label="قيمة الوارد والمنصرف خلال آخر ستة أشهر">
   ${[0, 0.25, 0.5, 0.75, 1].map((f) => h`<line x1="${L}" x2="${W}" y1="${y(max * f)}" y2="${y(max * f)}" stroke="#dde4ef"/><text x="${L - 8}" y="${y(max * f) + 4}" text-anchor="end">${nf.format(max * f)}</text>`)}
   ${months.map((m, i) => { const cx = L + slot * (i + 0.5), name = MONTHS[Number(m.month.slice(5)) - 1];
     return h`<g data-tip="${name} ${m.month.slice(0, 4)}\nوارد: ${nf.format(m.incoming)}\nمنصرف: ${nf.format(m.outgoing)}"><rect x="${cx - slot / 2}" y="${T}" width="${slot}" height="${H - T}" fill="transparent"/>
@@ -167,20 +178,21 @@ async function dashboard(el) {
   const load = async () => {
     const loc = Number($('#loc', el)?.value || 0);
     const [d, r] = await Promise.all([api(`dashboard?location=${loc}`), isAdmin() && !loc ? api(`reports?from=${daysAgo(29)}&to=${ymd(new Date())}`) : null]);
-    const m = d.months.at(-1), tile = (c, ic, v, t, s) => h`<div class="tile" style="background:${c}">${icon(ic)}<div><b>${v}</b>${t}<small>${s}</small></div></div>`;
+    for (const x of d.months) { x.incoming = Math.round(x.incoming / 1000); x.outgoing = Math.round(x.outgoing / 1000); }
+    const m = d.months.at(-1), basis = isAdmin() ? 'بسعر التكلفة' : 'بسعر البيع', tile = (c, ic, v, t, s) => h`<div class="tile" style="background:${c}">${icon(ic)}<div><b>${v}</b>${t}<small>${s}</small></div></div>`;
     const top = r?.shops[0]?.revenue || 1;
     box.innerHTML = out(h`<div class="tiles">
       ${tile('#1b63b8', 'box', n(d.products), 'الأصناف', 'صنف فعّال')}
-      ${tile('#0b7a3b', 'in', n(m.incoming), 'الوارد', 'وحدة هذا الشهر')}
-      ${tile('#a85f00', 'out', n(m.outgoing), 'المنصرف', 'وحدة هذا الشهر')}
+      ${tile('#0b7a3b', 'in', n(m.incoming), `وارد الشهر (${cur()})`, basis)}
+      ${tile('#a85f00', 'out', n(m.outgoing), `منصرف الشهر (${cur()})`, basis)}
       ${tile('#0b5d4b', 'coins', n(Math.round((d.value + (loc ? 0 : d.transit)) / 1000)), `قيمة المخزون (${cur()})`, isAdmin() ? (loc ? 'بسعر التكلفة' : 'بسعر التكلفة، مع ما في الطريق') : 'بسعر البيع')}
       ${loc !== 1 && tile('#0b2a5b', 'receipt', money(d.today.v), `مبيعات اليوم (${cur()})`, h`${n(d.today.n)} فاتورة`)}</div>
     <div class="grid">
-      <section class="card c5 wide"><h2>${icon('chart')}حركة المخزون (وحدات)</h2><div class="pad">${monthChart(d.months)}</div></section>
+      <section class="card c5 wide"><h2>${icon('chart')}حركة المخزون ${basis} (${cur()})</h2><div class="pad">${monthChart(d.months)}</div></section>
       <section class="card c4"><h2>${icon('box')}توزيع الأصناف</h2><div class="pad">${donut(d.categories)}</div></section>
       <section class="card c3"><h2>${icon('bell')}مستوى المخزون</h2><div class="pad">${gauge(d.health)}</div></section>
-      <section class="card c5 wide"><h2 class="alert">${icon('bell')}تنبيهات إعادة الطلب<a href="#alerts">عرض الكل</a></h2>${table(['الصنف', 'الموقع', 'الرصيد', 'الحد'], d.alerts.map((a) => [a.name, a.location, h`<span class="pill bad">${n(a.qty)}</span>`, n(a.min)]), 'لا توجد تنبيهات حالياً')}</section>
-      <section class="card c7 wide"><h2>${icon('move')}آخر الحركات<a href="#movements">عرض الكل</a></h2>${table(['التاريخ', 'النوع', 'الصنف', 'الكمية', 'الموقع'], d.recent.map((x) => [when(x.ts), pill(TYPES[x.type]), x.name, n(x.qty), x.location]), 'لا توجد حركات بعد')}</section>
+      <section class="card c5 wide"><h2 class="alert">${icon('bell')}تنبيهات إعادة الطلب<a href="#alerts">عرض الكل</a></h2>${table(['الصنف', 'الموقع', 'الرصيد', 'الحد'], d.alerts.map((a) => [a.name, a.location, h`<span class="pill bad">${qty(a.qty)}</span>`, qty(a.min, a.unit)]), 'لا توجد تنبيهات حالياً')}</section>
+      <section class="card c7 wide"><h2>${icon('move')}آخر الحركات<a href="#movements">عرض الكل</a></h2>${table(['التاريخ', 'النوع', 'الصنف', 'الكمية', 'الموقع'], d.recent.map((x) => [when(x.ts), pill(TYPES[x.type]), x.name, qty(x.qty, x.unit), x.location]), 'لا توجد حركات بعد')}</section>
       ${r && h`<section class="card" style="grid-column:1/-1"><h2>${icon('receipt')}مبيعات المحلات خلال 30 يوماً (${cur()})</h2><div class="pad bars">${r.shops.map((s) => h`<span>${s.name}</span><div data-tip="${s.name}\n${s.invoices} فاتورة"><i style="width:${Math.max(0, (s.revenue / top) * 100)}%"></i></div>${money(s.revenue)}`)}</div></section>`}
     </div>`);
   };
@@ -198,15 +210,18 @@ function lineEditor(el, products, mode, initial = [], onChange = () => {}) {
   const left = (p) => (mode === 'sale' ? p.qty : p.warehouse);
   const hide = () => { ul.hidden = true; find.setAttribute('aria-expanded', 'false'); };
   function draw() {
-    rows.innerHTML = out(list.length ? h`<div class="scroll"><table><thead><tr><th>الصنف</th><th>${mode === 'sale' ? 'المتوفر' : 'في المستودع'}</th><th>الكمية</th>${mode === 'purchase' && h`<th>تكلفة الوحدة</th>`}${mode === 'sale' && h`<th>السعر</th><th>المجموع</th>`}<th></th></tr></thead><tbody>${list.map((l, i) => h`<tr><td class="wrap">${l.p.name} <span class="muted">${l.p.unit}</span></td><td>${n(left(l.p))}</td>
-      <td><input data-q="${i}" inputmode="numeric" value="${l.qty}" aria-label="كمية ${l.p.name}"></td>${mode === 'purchase' && h`<td><input data-c="${i}" inputmode="decimal" value="${l.cost}" aria-label="تكلفة ${l.p.name}"></td>`}
-      ${mode === 'sale' && h`<td>${money(l.p.price)}</td><td data-t="${i}">${money((toInt(l.qty) || 0) * l.p.price)}</td>`}<td><button type="button" class="small danger" data-x="${i}">حذف</button></td></tr>`)}</tbody></table></div>` : empty('لم تُضف أصنافاً بعد'));
+    rows.innerHTML = out(list.length ? h`<div class="scroll"><table><thead><tr><th>الصنف</th><th>${mode === 'sale' ? 'المتوفر' : 'في المستودع'}</th><th>الكمية</th>${mode === 'purchase' && h`<th>تكلفة الوحدة</th>`}${mode === 'sale' && h`<th>السعر</th><th>المجموع</th>`}<th></th></tr></thead><tbody>${list.map((l, i) => h`<tr><td class="wrap">${l.p.name} <span class="muted">${l.p.unit}</span></td><td>${qty(left(l.p))}</td>
+      <td><input data-q="${i}" inputmode="decimal" value="${l.qty}" aria-label="كمية ${l.p.name} (${l.p.unit})"></td>${mode === 'purchase' && h`<td><input data-c="${i}" inputmode="decimal" value="${l.cost}" aria-label="تكلفة ${l.p.name}"></td>`}
+      ${mode === 'sale' && h`<td>${money(l.p.price)}</td><td data-t="${i}">${money(lineAmount(toQty(l.qty, l.p) || 0, l.p.price))}</td>`}<td><button type="button" class="small danger" data-x="${i}">حذف</button></td></tr>`)}</tbody></table></div>` : empty('لم تُضف أصنافاً بعد'));
     onChange(list);
   }
   function add(p) {
     const l = list.find((x) => x.p.id === p.id);
-    if (l) l.qty = String((toInt(l.qty) || 0) + 1); else list.push({ p, qty: '1', cost: String((p.cost ?? 0) / 1000) });
-    find.value = ''; hide(); draw(); find.focus();
+    if (l) l.qty = String(((toQty(l.qty, p) || 0) + 1000) / 1000); else list.push({ p, qty: '1', cost: String((p.cost ?? 0) / 1000) });
+    find.value = ''; hide(); draw();
+    // ما يوزن أو يُقاس يحتاج إدخال كميته فوراً
+    const q = p.fractional && $(`[data-q="${list.findIndex((x) => x.p.id === p.id)}"]`, rows);
+    if (q) { q.focus(); q.select(); } else find.focus();
   }
   function search() {
     const t = digits(find.value).toLowerCase();
@@ -215,7 +230,7 @@ function lineEditor(el, products, mode, initial = [], onChange = () => {}) {
   }
   function show() {
     ul.hidden = !find.value.trim(); find.setAttribute('aria-expanded', String(!ul.hidden));
-    ul.innerHTML = out(hits.length ? hits.map((p, i) => h`<li role="option" data-i="${i}" aria-selected="${i === sel}"><span>${p.name} <span class="muted num">${p.sku}</span></span><span class="muted">${n(left(p))}</span></li>`) : h`<li class="muted">لا يوجد صنف مطابق</li>`);
+    ul.innerHTML = out(hits.length ? hits.map((p, i) => h`<li role="option" data-i="${i}" aria-selected="${i === sel}"><span>${p.name} <span class="muted num">${p.sku}</span></span><span class="muted">${qty(left(p), p.unit)}</span></li>`) : h`<li class="muted">لا يوجد صنف مطابق</li>`);
   }
   find.oninput = search;
   find.onkeydown = (e) => {
@@ -226,17 +241,18 @@ function lineEditor(el, products, mode, initial = [], onChange = () => {}) {
   find.onblur = () => setTimeout(hide, 150);
   ul.onmousedown = (e) => { e.preventDefault(); const li = e.target.closest('[data-i]'); if (li) add(hits[li.dataset.i]); };
   rows.oninput = ({ target: t }) => {
-    if (t.dataset.q) { const l = list[t.dataset.q]; l.qty = t.value; const c = $(`[data-t="${t.dataset.q}"]`, rows); if (c) c.innerHTML = out(money((toInt(l.qty) || 0) * l.p.price)); }
+    if (t.dataset.q) { const l = list[t.dataset.q]; l.qty = t.value; const c = $(`[data-t="${t.dataset.q}"]`, rows); if (c) c.innerHTML = out(money(lineAmount(toQty(l.qty, l.p) || 0, l.p.price))); }
     if (t.dataset.c) list[t.dataset.c].cost = t.value;
     onChange(list);
   };
+  rows.onkeydown = (e) => { if (e.key === 'Enter' && e.target.matches('input')) { e.preventDefault(); find.focus(); } };
   rows.onclick = (e) => { const x = e.target.dataset.x; if (x) { list.splice(x, 1); draw(); } };
   draw();
   return () => {
     if (!list.length) throw new Error('أضف صنفاً واحداً على الأقل');
     return list.map((l) => {
-      const qty = toInt(l.qty), item = { product_id: l.p.id, qty };
-      if (!(qty > 0)) throw new Error(`أدخل كمية صحيحة لـ «${l.p.name}»`);
+      const v = toQty(l.qty, l.p), item = { product_id: l.p.id, qty: v };
+      if (!(v > 0)) throw badQty(l.p);
       if (mode === 'purchase') { item.cost = toMilli(l.cost); if (Number.isNaN(item.cost)) throw new Error(`أدخل تكلفة صحيحة لـ «${l.p.name}»`); }
       return item;
     });
@@ -248,23 +264,22 @@ async function pos(el) {
   const products = await api('products');
   el.innerHTML = out(h`<section class="card" style="overflow:visible"><div class="pad"><div id="lines"></div><div class="actions" style="align-items:center"><span class="total" id="sum" style="margin-inline-end:auto"></span><button class="primary" id="pay">تسجيل البيع</button></div></div></section>`);
   let total = 0;
-  const get = lineEditor($('#lines', el), products, 'sale', [], (l) => { total = l.reduce((a, x) => a + (toInt(x.qty) || 0) * x.p.price, 0); $('#sum', el).innerHTML = out(h`${money(total)} ${cur()}`); });
+  const get = lineEditor($('#lines', el), products, 'sale', [], (l) => { total = l.reduce((a, x) => a + lineAmount(toQty(x.qty, x.p) || 0, x.p.price), 0); $('#sum', el).innerHTML = out(h`${money(total)} ${cur()}`); });
   $('#pay', el).onclick = (e) => run(e.target, async () => { const { id } = await api('sales', 'POST', { items: get(), total }); toast(`سُجّلت الفاتورة رقم ${id}`); await pos(el); await saleDialog(id); });
   $('#find', el).focus();
 }
 async function saleDialog(id) {
-  const s = await api(`sales/${id}`), back = s.items.reduce((a, i) => a + i.returned * i.price, 0), can = s.items.some((i) => i.returned < i.qty);
+  const s = await api(`sales/${id}`), back = s.items.reduce((a, i) => a + i.refunded, 0), can = s.items.some((i) => i.returned < i.qty);
   open(h`<h2>${S.settings.company}</h2><p>${s.location} <span class="num">${s.phone}</span></p><p class="muted">فاتورة رقم ${n(s.id)} بتاريخ ${when(s.ts)}</p>
-    <div class="scroll"><table><thead><tr><th>الصنف</th><th>الكمية</th><th>السعر</th><th>المجموع</th>${back > 0 && h`<th>مرتجع</th>`}</tr></thead><tbody>${s.items.map((i) => h`<tr><td class="wrap">${i.name}</td><td>${n(i.qty)}</td><td>${money(i.price)}</td><td>${money(i.qty * i.price)}</td>${back > 0 && h`<td>${n(i.returned)}</td>`}</tr>`)}</tbody></table></div>
+    <div class="scroll"><table><thead><tr><th>الصنف</th><th>الكمية</th><th>السعر</th><th>المجموع</th>${back > 0 && h`<th>مرتجع</th>`}</tr></thead><tbody>${s.items.map((i) => h`<tr><td class="wrap">${i.name}</td><td>${qty(i.qty, i.unit)}</td><td>${money(i.price)}</td><td>${money(i.amount)}</td>${back > 0 && h`<td>${qty(i.returned)}</td>`}</tr>`)}</tbody></table></div>
     <p class="total">${money(s.total)} ${cur()}</p>${back > 0 && h`<p>قيمة المرتجع: ${money(back)} ${cur()}</p>`}
     <div class="actions noprint">${can && h`<button class="danger" id="ret">إرجاع أصناف</button>`}<button id="print">طباعة</button><button class="primary" data-close>إغلاق</button></div>`);
   $('#print').onclick = () => print();
   if (can) $('#ret').onclick = () => {
-    open(h`<h2>إرجاع من الفاتورة ${n(id)}</h2><p class="muted">تعود الكمية إلى مخزون ${s.location}.</p><form>${table(['الصنف', 'يمكن إرجاعه', 'كمية المرتجع'], s.items.filter((i) => i.returned < i.qty).map((i) => [i.name, n(i.qty - i.returned), h`<input name="${i.product_id}" inputmode="numeric" value="0" aria-label="مرتجع ${i.name}">`]))}
+    open(h`<h2>إرجاع من الفاتورة ${n(id)}</h2><p class="muted">تعود الكمية إلى مخزون ${s.location}.</p><form>${table(['الصنف', 'يمكن إرجاعه', 'كمية المرتجع'], s.items.filter((i) => i.returned < i.qty).map((i) => [i.name, qty(i.qty - i.returned, i.unit), h`<input name="${i.product_id}" inputmode="decimal" value="0" aria-label="مرتجع ${i.name}">`]))}
       <div class="actions"><button type="button" data-close>إلغاء</button><button class="primary" type="submit">تأكيد الإرجاع</button></div></form>`);
     onSubmit($('form', dialog), async (f) => {
-      const items = Object.entries(f).map(([k, v]) => ({ product_id: Number(k), qty: toInt(v) }));
-      if (items.some((i) => Number.isNaN(i.qty))) throw new Error('أدخل أعداداً صحيحة');
+      const items = readQtys(f, s.items);
       await api(`sales/${id}/return`, 'POST', { items: items.filter((i) => i.qty) });
       toast('سُجّل المرتجع'); await render(); await saleDialog(id);
     });
@@ -278,7 +293,7 @@ async function salesView(el) {
   el.innerHTML = out(h`<div class="bar">${isAdmin() && h`<label>المحل${locSelect('loc', 'كل المحلات', 'shop')}</label>`}${rangeFields(30)}</div><section class="card" id="t"></section>`);
   await filters(el, async () => {
     const rows = await api(`sales?${params(el)}`);
-    $('#t', el).innerHTML = out(h`${table(['رقم', 'التاريخ', 'المحل', 'الوحدات', `المبلغ (${cur()})`, 'المرتجع', ''], rows.map((s) => [n(s.id), when(s.ts), s.location, n(s.qty), money(s.total), s.refunded ? money(s.refunded) : '', h`<button class="small" data-id="${s.id}">عرض</button>`]), 'لا توجد فواتير في هذه الفترة')}${rows.length === 300 && h`<p class="pad muted">تظهر أحدث 300 فاتورة. ضيّق الفترة لرؤية الأقدم.</p>`}`);
+    $('#t', el).innerHTML = out(h`${table(['رقم', 'التاريخ', 'المحل', 'الأصناف', `المبلغ (${cur()})`, 'المرتجع', ''], rows.map((s) => [n(s.id), when(s.ts), s.location, n(s.lines), money(s.total), s.refunded ? money(s.refunded) : '', h`<button class="small" data-id="${s.id}">عرض</button>`]), 'لا توجد فواتير في هذه الفترة')}${rows.length === 300 && h`<p class="pad muted">تظهر أحدث 300 فاتورة. ضيّق الفترة لرؤية الأقدم.</p>`}`);
   });
   $('#t', el).onclick = (e) => { if (e.target.dataset.id) run(e.target, () => saleDialog(e.target.dataset.id)); };
 }
@@ -290,45 +305,56 @@ async function productsView(el) {
   const draw = () => {
     const t = digits($('#s', el).value).toLowerCase(), rows = list.filter((p) => `${p.name} ${p.sku} ${p.category}`.toLowerCase().includes(t));
     $('#t', el).innerHTML = out(!rows.length ? empty(list.length ? 'لا يوجد صنف مطابق' : 'لا توجد أصناف بعد') : h`<div class="scroll"><table><thead><tr><th>الرمز</th><th>الصنف</th><th>التصنيف</th>${isAdmin() && h`<th>التكلفة</th>`}<th>السعر</th><th>المستودع</th><th>${isAdmin() ? 'كل المواقع' : 'رصيد المحل'}</th>${isAdmin() && h`<th></th>`}</tr></thead><tbody>${rows.map((p) => h`<tr class="${!p.active && 'off'}"><td class="num">${p.sku}</td><td class="wrap">${p.name} <span class="muted">${p.unit}</span> ${!p.active && pill(['موقوف', ''])}</td><td>${p.category}</td>${isAdmin() && h`<td>${money(p.cost)}</td>`}<td>${money(p.price)}</td>
-      <td>${n(p.warehouse)}</td><td>${n(isAdmin() ? p.total : p.qty)}</td>${isAdmin() && h`<td><button class="small" data-stock="${p.id}">الأرصدة والجرد</button> <button class="small" data-edit="${p.id}">تعديل</button></td>`}</tr>`)}</tbody></table></div>`);
+      <td>${qty(p.warehouse)}</td><td>${qty(isAdmin() ? p.total : p.qty)}</td>${isAdmin() && h`<td><button class="small" data-stock="${p.id}">الأرصدة والجرد</button> <button class="small" data-edit="${p.id}">تعديل</button></td>`}</tr>`)}</tbody></table></div>`);
   };
   $('#s', el).oninput = draw; draw();
   $('#csv', el).onclick = () => (isAdmin()
-    ? csv('stock', ['الرمز', 'الصنف', 'التصنيف', 'الوحدة', 'التكلفة', 'السعر', ...S.locations.map((l) => l.name)], list.map((p) => [p.sku, p.name, p.category, p.unit, p.cost / 1000, p.price / 1000, ...S.locations.map((l) => p.stock[l.id] ?? 0)]))
-    : csv('stock', ['الرمز', 'الصنف', 'التصنيف', 'الوحدة', 'السعر', 'رصيد المحل'], list.map((p) => [p.sku, p.name, p.category, p.unit, p.price / 1000, p.qty])));
+    ? csv('stock', ['الرمز', 'الصنف', 'التصنيف', 'الوحدة', 'التكلفة', 'السعر', ...S.locations.map((l) => l.name)], list.map((p) => [p.sku, p.name, p.category, p.unit, p.cost / 1000, p.price / 1000, ...S.locations.map((l) => (p.stock[l.id] ?? 0) / 1000)]))
+    : csv('stock', ['الرمز', 'الصنف', 'التصنيف', 'الوحدة', 'السعر', 'رصيد المحل'], list.map((p) => [p.sku, p.name, p.category, p.unit, p.price / 1000, p.qty / 1000])));
   if (!isAdmin()) return;
   $('#new', el).onclick = () => productForm(list);
   $('#t', el).onclick = ({ target: { dataset: d } }) => { const p = list.find((x) => x.id === Number(d.edit || d.stock)); if (d.edit) productForm(list, p); if (d.stock) stockDialog(p); };
 }
+const UNITS = {
+  'بالعدد': ['قطعة', 'علبة', 'عبوة', 'كرتونة', 'كيس', 'طقم', 'زوج', 'دزينة', 'ربطة'], 'بالوزن': ['كيلوغرام', 'غرام', 'طن', 'رطل', 'أونصة'],
+  'بالحجم': ['لتر', 'مليلتر', 'غالون', 'متر مكعب'], 'بالطول': ['متر', 'سنتيمتر'], 'بالمساحة': ['متر مربع'],
+};
+const measureOf = (unit) => Object.keys(UNITS).find((k) => UNITS[k].includes(unit));
 function productForm(list, p) {
+  // صنف وحدته غير قياسية، أو مضبوط بخلاف المعتاد لوحدته، يُعرض كوحدة مخصّصة
+  const unit = p?.unit ?? 'قطعة', m = measureOf(unit), custom = !m || (p && Boolean(p.fractional) !== (m !== 'بالعدد'));
   const f = (name, label, value, extra = '') => h`<label>${label}<input name="${name}" value="${value}" required ${new Raw(extra)}></label>`;
-  open(h`<h2>${p ? 'تعديل صنف' : 'صنف جديد'}</h2><form><div class="fields">${f('name', 'اسم الصنف', p?.name)}${f('sku', 'الرمز / الباركود', p?.sku)}${f('category', 'التصنيف', p?.category, 'list="cats"')}${f('unit', 'الوحدة', p?.unit ?? 'قطعة')}
-    ${!p && f('cost', `التكلفة (${cur()})`, '0', 'inputmode="decimal"')}${f('price', `سعر البيع (${cur()})`, p ? p.price / 1000 : '', 'inputmode="decimal"')}${f('min_warehouse', 'الحد الأدنى في المستودع', p?.min_warehouse ?? 0, 'inputmode="numeric"')}${f('min_shop', 'الحد الأدنى في كل محل', p?.min_shop ?? 0, 'inputmode="numeric"')}
+  open(h`<h2>${p ? 'تعديل صنف' : 'صنف جديد'}</h2><form><div class="fields">${f('name', 'اسم الصنف', p?.name)}${f('sku', 'الرمز / الباركود', p?.sku)}${f('category', 'التصنيف', p?.category, 'list="cats"')}<label>وحدة القياس<select id="unit" name="unit">${Object.entries(UNITS).map(([g, us]) => h`<optgroup label="${g}">${us.map((u) => h`<option ${!custom && u === unit && new Raw('selected')}>${u}</option>`)}</optgroup>`)}<option value="" ${custom && new Raw('selected')}>وحدة أخرى</option></select></label>
+    <label class="cu">اسم الوحدة<input name="unit2" value="${custom && unit}" maxlength="30"></label><label class="cu">تقبل الكسور؟<select name="frac2"><option value="1">نعم، مثل 1.5</option><option value="0" ${custom && p && !p.fractional && new Raw('selected')}>لا، عدد صحيح فقط</option></select></label>
+    ${!p && f('cost', `تكلفة الوحدة (${cur()})`, '0', 'inputmode="decimal"')}${f('price', `سعر بيع الوحدة (${cur()})`, p ? p.price / 1000 : '', 'inputmode="decimal"')}${f('min_warehouse', 'الحد الأدنى في المستودع', (p?.min_warehouse ?? 0) / 1000, 'inputmode="decimal"')}${f('min_shop', 'الحد الأدنى في كل محل', (p?.min_shop ?? 0) / 1000, 'inputmode="decimal"')}
     ${p && h`<label>الحالة<select name="active"><option value="1">فعّال</option><option value="0" ${!p.active && new Raw('selected')}>موقوف</option></select></label>`}</div><datalist id="cats">${[...new Set(list.map((x) => x.category))].map((c) => h`<option value="${c}">`)}</datalist>
     <p class="muted">${p ? 'التكلفة تُحسب تلقائياً من المشتريات. ' : 'يبدأ الرصيد من صفر؛ أدخل الكميات من شاشة المشتريات. '}الحد الأدنى صفر يعني بلا تنبيه.</p>
     <div class="actions"><button type="button" data-close>إلغاء</button><button class="primary" type="submit">حفظ</button></div></form>`);
+  const swap = () => { const on = !$('#unit').value; $$('.cu', dialog).forEach((x) => { x.hidden = !on; }); $('.cu input', dialog).required = on; };
+  $('#unit').onchange = swap; swap();
   onSubmit($('form', dialog), async (d) => {
-    const b = { ...d, sku: digits(d.sku), price: toMilli(d.price), min_warehouse: toInt(d.min_warehouse), min_shop: toInt(d.min_shop), active: d.active !== '0' };
+    const fractional = d.unit ? measureOf(d.unit) !== 'بالعدد' : d.frac2 === '1';
+    const b = { name: d.name, category: d.category, sku: digits(d.sku), unit: d.unit || d.unit2, fractional, price: toMilli(d.price), min_warehouse: toQty(d.min_warehouse, { fractional }), min_shop: toQty(d.min_shop, { fractional }), active: d.active !== '0' };
     if (!p) b.cost = toMilli(d.cost);
     if ([b.price, b.min_warehouse, b.min_shop, b.cost ?? 0].some(Number.isNaN)) throw new Error('تحقق من الأرقام المدخلة');
     await api(p ? `products/${p.id}` : 'products', p ? 'PUT' : 'POST', b); toast('تم الحفظ'); await render();
   });
 }
 function stockDialog(p) {
-  open(h`<h2>أرصدة ${p.name}</h2>${table(['الموقع', 'الرصيد المسجّل'], S.locations.map((l) => [l.name, n(p.stock[l.id])]))}
-    <h2 style="margin-top:20px">تسجيل جرد</h2><form><div class="fields"><label>الموقع${locSelect('al')}</label><label>العدد الفعلي<input name="counted" inputmode="numeric" required></label><label>السبب<input name="note" required placeholder="جرد دوري، تلف، فقدان"></label></div>
+  open(h`<h2>أرصدة ${p.name}</h2>${table(['الموقع', 'الرصيد المسجّل'], S.locations.map((l) => [l.name, qty(p.stock[l.id], p.unit)]))}
+    <h2 style="margin-top:20px">تسجيل جرد</h2><form><div class="fields"><label>الموقع${locSelect('al')}</label><label>الكمية الفعلية (${p.unit})<input name="counted" inputmode="decimal" required></label><label>السبب<input name="note" required placeholder="جرد دوري، تلف، فقدان"></label></div>
     <div class="actions"><button type="button" data-close>إغلاق</button><button class="primary" type="submit">تصحيح الرصيد</button></div></form>`);
   onSubmit($('form', dialog), async (f) => {
-    const counted = toInt(f.counted); if (Number.isNaN(counted)) throw new Error('أدخل عدداً صحيحاً');
+    const counted = toQty(f.counted, p); if (Number.isNaN(counted)) throw badQty(p);
     const { diff } = await api('adjust', 'POST', { product_id: p.id, location_id: Number(f.location_id), counted, note: f.note });
-    toast(diff ? `صُحّح الرصيد، الفرق ${diff}` : 'الرصيد مطابق، لا فرق'); await render();
+    toast(diff ? `صُحّح الرصيد، الفرق ${diff / 1000} ${p.unit}` : 'الرصيد مطابق، لا فرق'); await render();
   });
 }
 
 // ---------- الطلبات ----------
 async function ordersView(el) {
   const rows = await api('orders');
-  el.innerHTML = out(h`<div class="bar"><button class="primary" id="new">${isAdmin() ? 'تزويد محل' : 'طلب بضاعة'}</button></div><section class="card">${table(['رقم', 'التاريخ', 'المحل', 'الحالة', 'الأصناف', 'المطلوب', 'المُرسل', 'المُستلم', ''], rows.map((o) => [n(o.id), when(o.created), o.location, pill(STATUS[o.status]), n(o.lines), n(o.requested), o.shipped != null && n(o.shipped), o.received != null && h`${n(o.received)} ${o.received < o.shipped && pill([`عجز ${o.shipped - o.received}`, 'bad'])}`, h`<button class="small" data-id="${o.id}">${(isAdmin() ? o.status === 'pending' : o.status === 'shipped') ? 'مراجعة' : 'عرض'}</button>`]), 'لا توجد طلبات بعد')}</section>`);
+  el.innerHTML = out(h`<div class="bar"><button class="primary" id="new">${isAdmin() ? 'تزويد محل' : 'طلب بضاعة'}</button></div><section class="card">${table(['رقم', 'التاريخ', 'المحل', 'الحالة', 'الأصناف', 'ملاحظة', ''], rows.map((o) => [n(o.id), when(o.created), o.location, pill(STATUS[o.status]), n(o.lines), o.short > 0 ? pill([`عجز في ${o.short} من الأصناف`, 'bad']) : o.note, h`<button class="small" data-id="${o.id}">${(isAdmin() ? o.status === 'pending' : o.status === 'shipped') ? 'مراجعة' : 'عرض'}</button>`]), 'لا توجد طلبات بعد')}</section>`);
   $('#new', el).onclick = (e) => run(e.target, () => newOrder());
   $('.card', el).onclick = (e) => { if (e.target.dataset.id) run(e.target, () => orderDialog(e.target.dataset.id)); };
   if (prefill) { const p = prefill; prefill = null; await newOrder(p); }
@@ -338,7 +364,7 @@ async function newOrder({ location_id, items = [] } = {}) {
   open(h`<h2>${isAdmin() ? 'تزويد محل' : 'طلب بضاعة من المستودع'}</h2><form><div class="fields">${isAdmin() && h`<label>المحل${locSelect('ol', null, 'shop')}</label>`}<label>ملاحظة (اختياري)<input name="note" maxlength="300"></label></div><div id="lines" style="margin-top:12px"></div>
     <div class="actions"><button type="button" data-close>إلغاء</button><button class="primary" type="submit">${isAdmin() ? 'متابعة إلى الإرسال' : 'إرسال الطلب'}</button></div></form>`);
   if (location_id && isAdmin()) $('#ol').value = location_id;
-  const get = lineEditor($('#lines', dialog), products, 'order', items.map((i) => ({ p: products.find((p) => p.id === i.product_id), qty: String(i.qty) })));
+  const get = lineEditor($('#lines', dialog), products, 'order', items.map((i) => ({ p: products.find((p) => p.id === i.product_id), qty: String(i.qty / 1000) })));
   onSubmit($('form', dialog), async (f) => {
     const { id } = await api('orders', 'POST', { items: get(), note: f.note, location_id: Number(f.location_id) });
     await render(); if (isAdmin()) await orderDialog(id); else toast(`أُرسل الطلب رقم ${id} إلى المستودع`);
@@ -349,13 +375,12 @@ async function orderDialog(id) {
   open(h`<h2>طلب ${n(o.id)} إلى ${o.location} ${pill(STATUS[o.status])}</h2>${o.note && h`<p>${o.note}</p>`}
     <p class="muted">أُنشئ ${when(o.created)}${o.shipped && h`، أُرسل ${when(o.shipped)}`}${o.received && h`، استُلم ${when(o.received)}`}</p>
     ${edit && h`<p>${ship ? 'راجع الكميات ثم أرسل. تُخصم من المستودع فور الإرسال.' : 'أدخل ما وصل فعلاً. أي فرق عن المُرسل يظهر للإدارة كعجز.'}</p>`}
-    <form>${table(['الصنف', ship && 'في المستودع', 'المطلوب', !ship && 'المُرسل', recv ? 'وصل فعلاً' : ship ? 'سيُرسل' : 'المُستلم'].filter(Boolean), o.items.map((i) => [i.name, ship && n(i.available), n(i.requested), !ship && (i.shipped == null ? '' : n(i.shipped)),
-      edit ? h`<input name="${i.product_id}" inputmode="numeric" value="${ship ? Math.min(i.requested, i.available) : i.shipped}" aria-label="كمية ${i.name}">` : i.received == null ? '' : n(i.received)].filter((x) => x !== false)))}
+    <form>${table(['الصنف', ship && 'في المستودع', 'المطلوب', !ship && 'المُرسل', recv ? 'وصل فعلاً' : ship ? 'سيُرسل' : 'المُستلم'].filter(Boolean), o.items.map((i) => [i.name, ship && qty(i.available), qty(i.requested, i.unit), !ship && (i.shipped == null ? '' : qty(i.shipped)),
+      edit ? h`<input name="${i.product_id}" inputmode="decimal" value="${(ship ? Math.min(i.requested, i.available) : i.shipped) / 1000}" aria-label="كمية ${i.name}">` : i.received == null ? '' : qty(i.received)].filter((x) => x !== false)))}
     <div class="actions">${o.status === 'pending' && h`<button type="button" class="danger" id="no">${isAdmin() ? 'رفض الطلب' : 'إلغاء الطلب'}</button>`}<button type="button" data-close>إغلاق</button>${edit && h`<button class="primary" type="submit">${ship ? 'إرسال إلى المحل' : 'تأكيد الاستلام'}</button>`}</div></form>`);
   if ($('#no')) $('#no').onclick = (e) => run(e.target, async () => { await api(`orders/${id}/close`, 'POST'); toast(isAdmin() ? 'رُفض الطلب' : 'أُلغي الطلب'); await render(); });
   if (edit) onSubmit($('form', dialog), async (f) => {
-    const items = Object.entries(f).map(([k, v]) => ({ product_id: Number(k), qty: toInt(v) }));
-    if (items.some((i) => Number.isNaN(i.qty))) throw new Error('أدخل أعداداً صحيحة');
+    const items = readQtys(f, o.items);
     await api(`orders/${id}/${ship ? 'ship' : 'receive'}`, 'POST', { items }); toast(ship ? 'أُرسلت البضاعة' : 'أُضيفت البضاعة إلى مخزون المحل'); await render();
   });
 }
@@ -370,8 +395,8 @@ async function purchasesView(el) {
 async function newPurchase({ items = [] } = {}) {
   const products = await api('products');
   open(h`<h2>تسجيل شراء إلى المستودع</h2><form><label>المورّد<input name="supplier" required maxlength="120"></label><div id="lines" style="margin-top:12px"></div><p class="total" id="sum"></p><div class="actions"><button type="button" data-close>إلغاء</button><button class="primary" type="submit">حفظ وإضافة إلى المستودع</button></div></form>`);
-  const get = lineEditor($('#lines', dialog), products, 'purchase', items.map((i) => { const p = products.find((x) => x.id === i.product_id); return { p, qty: String(i.qty), cost: String(p.cost / 1000) }; }),
-    (l) => { $('#sum', dialog).innerHTML = out(h`${money(l.reduce((a, x) => a + (toInt(x.qty) || 0) * (toMilli(x.cost) || 0), 0))} ${cur()}`); });
+  const get = lineEditor($('#lines', dialog), products, 'purchase', items.map((i) => { const p = products.find((x) => x.id === i.product_id); return { p, qty: String(i.qty / 1000), cost: String(p.cost / 1000) }; }),
+    (l) => { $('#sum', dialog).innerHTML = out(h`${money(l.reduce((a, x) => a + lineAmount(toQty(x.qty, x.p) || 0, toMilli(x.cost) || 0), 0))} ${cur()}`); });
   onSubmit($('form', dialog), async (f) => { await api('purchases', 'POST', { supplier: f.supplier, items: get() }); toast('أُضيفت البضاعة إلى المستودع'); await render(); });
 }
 
@@ -380,7 +405,7 @@ async function movementsView(el) {
   el.innerHTML = out(h`<div class="bar">${isAdmin() && h`<label>الموقع${locSelect('loc', 'كل المواقع')}</label>`}<label>النوع<select id="type"><option value="">كل الأنواع</option>${Object.entries(TYPES).filter(([k]) => isAdmin() || !['purchase', 'transfer_out'].includes(k)).map(([k, [t]]) => h`<option value="${k}">${t}</option>`)}</select></label>${rangeFields(30)}</div><section class="card" id="t"></section>`);
   await filters(el, async () => {
     const rows = await api(`movements?${params(el)}`);
-    $('#t', el).innerHTML = out(h`${table(['التاريخ', 'النوع', 'الصنف', 'الكمية', 'الموقع', 'المرجع', 'ملاحظة', 'المستخدم'], rows.map((m) => [when(m.ts), pill(TYPES[m.type]), m.name, n(m.qty), m.location, h`<span class="num">${m.ref}</span>`, m.note, m.username]), 'لا توجد حركات في هذه الفترة')}${rows.length === 300 && h`<p class="pad muted">تظهر أحدث 300 حركة. ضيّق الفترة لرؤية الأقدم.</p>`}`);
+    $('#t', el).innerHTML = out(h`${table(['التاريخ', 'النوع', 'الصنف', 'الكمية', 'الموقع', 'المرجع', 'ملاحظة', 'المستخدم'], rows.map((m) => [when(m.ts), pill(TYPES[m.type]), m.name, qty(m.qty, m.unit), m.location, h`<span class="num">${m.ref}</span>`, m.note, m.username]), 'لا توجد حركات في هذه الفترة')}${rows.length === 300 && h`<p class="pad muted">تظهر أحدث 300 حركة. ضيّق الفترة لرؤية الأقدم.</p>`}`);
   });
 }
 async function alertsView(el) {
@@ -391,7 +416,7 @@ async function alertsView(el) {
     const groups = [...new Set(rows.map((r) => r.location_id))].sort((a, b) => a - b);
     $('#t', el).innerHTML = out(rows.length ? groups.map((g) => { const r = rows.filter((x) => x.location_id === g);
       return h`<div class="pad bar" style="align-items:center"><h3>${r[0].location} <span class="muted">(${n(r.length)})</span></h3><button class="small primary end" data-g="${g}">${g === 1 ? 'تجهيز شراء' : isAdmin() ? 'تجهيز تزويد' : 'طلب الكل'}</button></div>
-      ${table(['الصنف', 'الرصيد', 'الحد الأدنى', 'الحالة'], r.map((a) => [a.name, n(a.qty), n(a.min), pill(a.qty ? ['يحتاج طلب', 'warn'] : ['نفد', 'bad'])]))}`; }) : empty('كل الأرصدة فوق الحد الأدنى'));
+      ${table(['الصنف', 'الرصيد', 'الحد الأدنى', 'الحالة'], r.map((a) => [a.name, qty(a.qty, a.unit), qty(a.min), pill(a.qty ? ['يحتاج طلب', 'warn'] : ['نفد', 'bad'])]))}`; }) : empty('كل الأرصدة فوق الحد الأدنى'));
   });
   $('#t', el).onclick = (e) => {
     const g = Number(e.target.dataset.g); if (!g) return;
@@ -402,15 +427,15 @@ async function alertsView(el) {
 }
 async function reportsView(el) {
   el.innerHTML = out(h`<div class="bar">${isAdmin() && h`<label>المحل${locSelect('loc', 'كل المحلات', 'shop')}</label>`}${rangeFields(29)}<button id="csv" class="end">تصدير إلى Excel</button></div><section class="card" id="a"></section><section class="card" id="b"></section>`);
-  const cols = [['qty', 'الوحدات', n], ['revenue', 'صافي المبيعات', money], ...(isAdmin() ? [['profit', 'الربح الإجمالي', money]] : [])];
+  const cols = [['revenue', 'صافي المبيعات', money], ...(isAdmin() ? [['profit', 'الربح الإجمالي', money]] : [])];
   let r;
   await filters(el, async () => {
     r = await api(`reports?${params(el)}`);
     const sum = (rows, k) => rows.reduce((a, x) => a + x[k], 0);
-    const block = (title, head, rows) => h`<h2>${title} (${cur()})</h2>${rows.length ? h`<div class="scroll"><table><thead><tr><th>${head}</th>${cols.map((c) => h`<th>${c[1]}</th>`)}</tr></thead><tbody>${rows.map((x) => h`<tr><td>${x.name}</td>${cols.map(([k, , f]) => h`<td>${f(x[k])}</td>`)}</tr>`)}</tbody>${rows.length > 1 && h`<tfoot><tr><td>الإجمالي</td>${cols.map(([k, , f]) => h`<td>${f(sum(rows, k))}</td>`)}</tr></tfoot>`}</table></div>` : empty('لا توجد مبيعات في هذه الفترة')}`;
-    $('#a', el).innerHTML = out(block('المبيعات حسب المحل', 'المحل', r.shops)); $('#b', el).innerHTML = out(block('المبيعات حسب الصنف', 'الصنف', r.products));
+    const block = (title, head, first, get, rows) => h`<h2>${title} (${cur()})</h2>${rows.length ? h`<div class="scroll"><table><thead><tr><th>${head}</th><th>${first}</th>${cols.map((c) => h`<th>${c[1]}</th>`)}</tr></thead><tbody>${rows.map((x) => h`<tr><td>${x.name}</td><td>${get(x)}</td>${cols.map(([k, , f]) => h`<td>${f(x[k])}</td>`)}</tr>`)}</tbody>${rows.length > 1 && h`<tfoot><tr><td colspan="2">الإجمالي</td>${cols.map(([k, , f]) => h`<td>${f(sum(rows, k))}</td>`)}</tr></tfoot>`}</table></div>` : empty('لا توجد مبيعات في هذه الفترة')}`;
+    $('#a', el).innerHTML = out(block('المبيعات حسب المحل', 'المحل', 'الفواتير', (x) => n(x.invoices), r.shops)); $('#b', el).innerHTML = out(block('المبيعات حسب الصنف', 'الصنف', 'الكمية', (x) => qty(x.qty, x.unit), r.products));
   });
-  $('#csv', el).onclick = () => { const row = (t) => (x) => [t, x.name, x.qty, ...cols.slice(1).map(([k]) => x[k] / 1000)]; csv('report', ['القسم', 'الاسم', ...cols.map((c) => c[1])], [...r.shops.map(row('محل')), ...r.products.map(row('صنف'))]); };
+  $('#csv', el).onclick = () => { const row = (t) => (x) => [t, x.name, x.invoices ?? '', x.unit ? x.qty / 1000 : '', x.unit ?? '', ...cols.map(([k]) => x[k] / 1000)]; csv('report', ['القسم', 'الاسم', 'الفواتير', 'الكمية', 'الوحدة', ...cols.map((c) => c[1])], [...r.shops.map(row('محل')), ...r.products.map(row('صنف'))]); };
 }
 
 // ---------- الإعدادات ----------
