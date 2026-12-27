@@ -1,0 +1,14 @@
+{
+  "name": "inventory-10-shops",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "نظام إدارة مخزون لمورّد يزوّد عشرة محلات تبيع للمستهلك",
+  "engines": { "node": ">=22.13" },
+  "scripts": {
+    "start": "node server/index.js",
+    "demo": "node server/index.js --demo",
+    "backup": "node server/backup.js",
+    "test": "node --test test/*.test.js"
+  }
+}
