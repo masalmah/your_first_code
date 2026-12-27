@@ -62,7 +62,7 @@ const routes = [
   }],
   ['PUT', '/api/settings', 'admin', ({ db, body }) => {
     const put = db.prepare('INSERT INTO settings VALUES (?,?) ON CONFLICT DO UPDATE SET value=excluded.value');
-    const company = text(body.company, 'اسم الشركة'), currency = text(body.currency, 'العملة', { max: 10 });
+    const company = text(body.company, 'اسم الشركة'), currency = text(body.currency, 'العملة', { max: 30 });
     put.run('company', company);
     put.run('currency', currency);
     return {};

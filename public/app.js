@@ -414,14 +414,18 @@ async function reportsView(el) {
 }
 
 // ---------- الإعدادات ----------
+const CURRENCIES = ['دينار أردني', 'شيكل', 'دولار أمريكي', 'يورو', 'ريال سعودي', 'درهم إماراتي', 'دينار كويتي', 'ريال قطري', 'دينار بحريني', 'ريال عماني', 'جنيه مصري', 'دينار عراقي', 'ليرة سورية', 'ليرة لبنانية', 'ريال يمني', 'دينار ليبي', 'دينار تونسي', 'دينار جزائري', 'درهم مغربي', 'جنيه سوداني', 'ليرة تركية'];
 async function settingsView(el) {
   const shops = isAdmin() ? await api('shops') : [];
-  el.innerHTML = out(h`${isAdmin() && h`<section class="card"><h2>بيانات الشركة</h2><form id="co" class="pad"><div class="fields"><label>اسم الشركة<input name="company" value="${S.settings.company}" required></label><label>العملة<input name="currency" value="${cur()}" required maxlength="10"></label></div><div class="actions"><button class="primary" type="submit">حفظ</button></div></form></section>
+  el.innerHTML = out(h`${isAdmin() && h`<section class="card"><h2>بيانات الشركة</h2><form id="co" class="pad"><div class="fields"><label>اسم الشركة<input name="company" value="${S.settings.company}" required></label><label>العملة<select id="cur" name="currency">${CURRENCIES.map((c) => h`<option ${c === cur() && new Raw('selected')}>${c}</option>`)}<option value="" ${!CURRENCIES.includes(cur()) && new Raw('selected')}>عملة أخرى</option></select></label>
+      <label id="other">اسم العملة<input name="other" value="${!CURRENCIES.includes(cur()) && cur()}" maxlength="30"></label></div><p class="muted">تغيير العملة يغيّر الاسم المعروض فقط، ولا يحوّل الأسعار المسجّلة.</p><div class="actions"><button class="primary" type="submit">حفظ</button></div></form></section>
     <section class="card" id="sh"><h2>المحلات وحساباتها</h2>${table(['المحل', 'الهاتف', 'اسم المستخدم', 'الحساب', ''], shops.map((s) => [s.name, h`<span class="num">${s.phone}</span>`, h`<span class="num">${s.username}</span>`, pill(s.enabled ? ['مفعّل', 'good'] : ['بلا كلمة مرور', 'warn']), h`<button class="small" data-id="${s.id}">تعديل</button>`]))}</section>`}
     <section class="card"><h2>تغيير كلمة المرور</h2><form id="pw" class="pad"><div class="fields"><label>الحالية<input name="current" type="password" autocomplete="current-password" required></label><label>الجديدة (8 أحرف على الأقل)<input name="password" type="password" autocomplete="new-password" minlength="8" required></label></div><div class="actions"><button class="primary" type="submit">تغيير</button></div></form></section>`);
   onSubmit($('#pw', el), async (f) => { await api('password', 'POST', f); login(); toast('تغيّرت كلمة المرور، سجّل الدخول من جديد'); });
   if (!isAdmin()) return;
-  onSubmit($('#co', el), async (f) => { await api('settings', 'PUT', f); toast('تم الحفظ'); await render(); });
+  const other = () => { const on = !$('#cur', el).value; $('#other', el).hidden = !on; $('#other input', el).required = on; };
+  $('#cur', el).onchange = other; other();
+  onSubmit($('#co', el), async (f) => { await api('settings', 'PUT', { company: f.company, currency: f.currency || f.other }); toast('تم الحفظ'); await render(); });
   $('#sh', el).onclick = (e) => {
     const s = shops.find((x) => x.id === Number(e.target.dataset.id)); if (!s) return;
     open(h`<h2>${s.name}</h2><form><div class="fields"><label>اسم المحل<input name="name" value="${s.name}" required></label><label>الهاتف<input name="phone" value="${s.phone}"></label><label>كلمة مرور جديدة لـ ${s.username}<input name="password" type="password" minlength="8" autocomplete="new-password" placeholder="${s.enabled ? 'اتركها فارغة للإبقاء عليها' : '8 أحرف على الأقل'}"></label></div><div class="actions"><button type="button" data-close>إلغاء</button><button class="primary" type="submit">حفظ</button></div></form>`);
