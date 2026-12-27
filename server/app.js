@@ -8,6 +8,7 @@ const file = (n, type) => ({ type, body: readFileSync(new URL(`../public/${n}`, 
 const STATIC = {
   '/': file('index.html', 'text/html; charset=utf-8'),
   '/app.js': file('app.js', 'text/javascript; charset=utf-8'),
+  '/calc.js': file('calc.js', 'text/javascript; charset=utf-8'),
   '/style.css': file('style.css', 'text/css; charset=utf-8'),
 };
 const { AppError, text } = svc;
@@ -16,11 +17,10 @@ function password(v) {
   if (typeof v !== 'string' || v.length < 8 || v.length > 200) throw new AppError('كلمة المرور يجب ألا تقل عن 8 أحرف');
   return v;
 }
-const settings = (db) => Object.fromEntries(db.prepare('SELECT * FROM settings').all().map((r) => [r.key, r.value]));
 
 const routes = [
   ['GET', '/api/me', 'any', ({ db, user }) => ({
-    user, settings: settings(db), waiting: query.waiting(db, user),
+    user, settings: svc.settings(db), waiting: query.waiting(db, user),
     locations: db.prepare('SELECT id, name, kind FROM locations WHERE ?1 OR id=?2 ORDER BY id').all(user.role === 'admin' ? 1 : 0, user.location_id),
   })],
   ['POST', '/api/password', 'any', ({ db, user, body }) => {
@@ -61,10 +61,7 @@ const routes = [
     return {};
   }],
   ['PUT', '/api/settings', 'admin', ({ db, body }) => {
-    const put = db.prepare('INSERT INTO settings VALUES (?,?) ON CONFLICT DO UPDATE SET value=excluded.value');
-    const company = text(body.company, 'اسم الشركة'), currency = text(body.currency, 'العملة', { max: 30 });
-    put.run('company', company);
-    put.run('currency', currency);
+    svc.saveSettings(db, body);
     return {};
   }],
 ].map(([method, path, role, handler]) => ({ method, role, handler, re: new RegExp(`^${path.replace(':id', '(\\d{1,12})')}$`) }));

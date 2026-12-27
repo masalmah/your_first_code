@@ -33,6 +33,8 @@ CREATE TABLE IF NOT EXISTS products (
   category TEXT NOT NULL,
   unit TEXT NOT NULL,
   fractional INTEGER NOT NULL DEFAULT 0,
+  tax_rate INTEGER, -- فارغ: النسبة العامة
+  tax_rate2 INTEGER,
   cost INTEGER NOT NULL CHECK (cost >= 0),
   price INTEGER NOT NULL CHECK (price >= 0),
   min_warehouse INTEGER NOT NULL DEFAULT 0 CHECK (min_warehouse >= 0),
@@ -54,7 +56,10 @@ CREATE TABLE IF NOT EXISTS movements (
   qty INTEGER NOT NULL,
   unit_cost INTEGER NOT NULL,
   unit_price INTEGER NOT NULL,
-  amount INTEGER NOT NULL DEFAULT 0,
+  amount INTEGER NOT NULL DEFAULT 0, -- المدفوع، شاملاً الضريبة وبعد الخصم
+  tax INTEGER NOT NULL DEFAULT 0, -- مجموع الضريبتين
+  tax2 INTEGER NOT NULL DEFAULT 0, -- جزء الضريبة الثانية منه
+  discount INTEGER NOT NULL DEFAULT 0,
   ref TEXT NOT NULL DEFAULT '',
   note TEXT NOT NULL DEFAULT '',
   user_id INTEGER NOT NULL REFERENCES users(id)
@@ -90,6 +95,11 @@ CREATE TABLE IF NOT EXISTS sales (
   id INTEGER PRIMARY KEY,
   location_id INTEGER NOT NULL REFERENCES locations(id),
   ts TEXT NOT NULL,
+  gross INTEGER NOT NULL,
+  discount INTEGER NOT NULL,
+  tax INTEGER NOT NULL,
+  tax2 INTEGER NOT NULL,
+  inclusive INTEGER NOT NULL,
   total INTEGER NOT NULL,
   user_id INTEGER NOT NULL REFERENCES users(id)
 );
@@ -103,34 +113,63 @@ CREATE TABLE IF NOT EXISTS sale_items (
   cost INTEGER NOT NULL,
   amount INTEGER NOT NULL DEFAULT 0,
   refunded INTEGER NOT NULL DEFAULT 0,
+  gross INTEGER NOT NULL,
+  discount INTEGER NOT NULL,
+  tax INTEGER NOT NULL,
+  tax2 INTEGER NOT NULL,
+  tax_rate INTEGER NOT NULL,
+  tax_rate2 INTEGER NOT NULL,
   PRIMARY KEY (sale_id, product_id)
 ) WITHOUT ROWID;
 `;
 
-/** النسخة 0 كانت تخزّن الكميات أعداداً كاملة؛ نحوّلها إلى أجزاء الألف بعد حفظ نسخة احتياطية. */
-function migrate(db, path) {
-  if (db.prepare('PRAGMA user_version').get().user_version >= 1) return;
-  const bak = `${path}.v0.bak`;
+// كل خطوة تنقل القاعدة من رقم نسختها إلى الذي يليه. لا تُعدّل خطوة منشورة؛ أضف خطوة جديدة.
+const UPGRADES = [
+  // الكميات من أعداد كاملة إلى أجزاء الألف، مع وحدات تقبل الكسور
+  `ALTER TABLE products ADD COLUMN fractional INTEGER NOT NULL DEFAULT 0;
+   ALTER TABLE movements ADD COLUMN amount INTEGER NOT NULL DEFAULT 0;
+   ALTER TABLE sale_items ADD COLUMN amount INTEGER NOT NULL DEFAULT 0;
+   ALTER TABLE sale_items ADD COLUMN refunded INTEGER NOT NULL DEFAULT 0;
+   UPDATE movements SET amount = CASE WHEN type IN ('sale','return') THEN -qty*unit_price ELSE 0 END, qty = qty*1000;
+   UPDATE sale_items SET amount = qty*price, refunded = returned*price, qty = qty*1000, returned = returned*1000;
+   UPDATE products SET min_warehouse = min_warehouse*1000, min_shop = min_shop*1000;
+   UPDATE stock SET qty = qty*1000;
+   UPDATE order_items SET requested = requested*1000, shipped = shipped*1000, received = received*1000;`,
+  // الضريبة والخصومات
+  `ALTER TABLE products ADD COLUMN tax_rate INTEGER;
+   ALTER TABLE products ADD COLUMN tax_rate2 INTEGER;
+   ALTER TABLE movements ADD COLUMN tax INTEGER NOT NULL DEFAULT 0;
+   ALTER TABLE movements ADD COLUMN tax2 INTEGER NOT NULL DEFAULT 0;
+   ALTER TABLE movements ADD COLUMN discount INTEGER NOT NULL DEFAULT 0;
+   ALTER TABLE sales ADD COLUMN gross INTEGER NOT NULL DEFAULT 0;
+   ALTER TABLE sales ADD COLUMN discount INTEGER NOT NULL DEFAULT 0;
+   ALTER TABLE sales ADD COLUMN tax INTEGER NOT NULL DEFAULT 0;
+   ALTER TABLE sales ADD COLUMN tax2 INTEGER NOT NULL DEFAULT 0;
+   ALTER TABLE sales ADD COLUMN inclusive INTEGER NOT NULL DEFAULT 1;
+   ALTER TABLE sale_items ADD COLUMN gross INTEGER NOT NULL DEFAULT 0;
+   ALTER TABLE sale_items ADD COLUMN discount INTEGER NOT NULL DEFAULT 0;
+   ALTER TABLE sale_items ADD COLUMN tax INTEGER NOT NULL DEFAULT 0;
+   ALTER TABLE sale_items ADD COLUMN tax2 INTEGER NOT NULL DEFAULT 0;
+   ALTER TABLE sale_items ADD COLUMN tax_rate INTEGER NOT NULL DEFAULT 0;
+   ALTER TABLE sale_items ADD COLUMN tax_rate2 INTEGER NOT NULL DEFAULT 0;
+   UPDATE sales SET gross = total;
+   UPDATE sale_items SET gross = amount;`,
+];
+function upgrade(db, path) {
+  const from = db.prepare('PRAGMA user_version').get().user_version;
+  if (from > UPGRADES.length) throw new Error('قاعدة البيانات من نسخة أحدث من هذا البرنامج');
+  if (from === UPGRADES.length) return;
+  const bak = `${path}.v${from}.bak`;
   if (path !== ':memory:' && !existsSync(bak)) db.prepare('VACUUM INTO ?').run(bak);
-  tx(db, () => db.exec(`
-    ALTER TABLE products ADD COLUMN fractional INTEGER NOT NULL DEFAULT 0;
-    ALTER TABLE movements ADD COLUMN amount INTEGER NOT NULL DEFAULT 0;
-    ALTER TABLE sale_items ADD COLUMN amount INTEGER NOT NULL DEFAULT 0;
-    ALTER TABLE sale_items ADD COLUMN refunded INTEGER NOT NULL DEFAULT 0;
-    UPDATE movements SET amount = CASE WHEN type IN ('sale','return') THEN -qty*unit_price ELSE 0 END, qty = qty*1000;
-    UPDATE sale_items SET amount = qty*price, refunded = returned*price, qty = qty*1000, returned = returned*1000;
-    UPDATE products SET min_warehouse = min_warehouse*1000, min_shop = min_shop*1000;
-    UPDATE stock SET qty = qty*1000;
-    UPDATE order_items SET requested = requested*1000, shipped = shipped*1000, received = received*1000;
-    PRAGMA user_version=1;`));
+  tx(db, () => db.exec(`${UPGRADES.slice(from).join('\n')} PRAGMA user_version=${UPGRADES.length};`));
 }
 
 export function openDb(path) {
   if (path !== ':memory:') mkdirSync(dirname(path), { recursive: true });
   const db = new DatabaseSync(path);
   db.exec('PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;');
-  if (db.prepare("SELECT 1 FROM sqlite_master WHERE name='products'").get()) migrate(db, path);
-  else db.exec(`${SCHEMA} PRAGMA user_version=1;`);
+  if (db.prepare("SELECT 1 FROM sqlite_master WHERE name='products'").get()) upgrade(db, path);
+  else db.exec(`${SCHEMA} PRAGMA user_version=${UPGRADES.length};`);
   return db;
 }
 

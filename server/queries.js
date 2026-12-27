@@ -83,8 +83,8 @@ export function dashboard(db, user, q) {
 export function reports(db, user, q) {
   const [from, to] = range(q);
   const loc = scope(user, q);
-  const sum = `-COALESCE(SUM(m.qty),0) AS qty, COALESCE(SUM(m.amount),0) AS revenue,
-    COALESCE(SUM(m.amount+ROUND(m.qty*1.0*m.unit_cost/1000)),0) AS profit`;
+  const sum = `-COALESCE(SUM(m.qty),0) AS qty, COALESCE(SUM(m.discount),0) AS discount, COALESCE(SUM(m.amount-m.tax),0) AS revenue, COALESCE(SUM(m.tax-m.tax2),0) AS tax1, COALESCE(SUM(m.tax2),0) AS tax2,
+    COALESCE(SUM(m.amount-m.tax+ROUND(m.qty*1.0*m.unit_cost/1000)),0) AS profit`;
   const cond = "m.type IN ('sale','return') AND date(m.ts,'localtime') BETWEEN ?1 AND ?2";
   const strip = (rows) => (user.role === 'admin' ? rows : rows.map(({ profit, ...r }) => r));
   return {
@@ -109,7 +109,7 @@ export const waiting = (db, user) => (user.role === 'admin'
 
 export const sales = (db, user, q) => {
   const [from, to] = range(q);
-  return db.prepare(`SELECT s.id, s.ts, s.total, l.name AS location, COUNT(*) AS lines, SUM(i.refunded) AS refunded
+  return db.prepare(`SELECT s.id, s.ts, s.total, s.discount, s.tax, l.name AS location, COUNT(*) AS lines, SUM(i.refunded) AS refunded
     FROM sales s JOIN locations l ON l.id=s.location_id JOIN sale_items i ON i.sale_id=s.id
     WHERE (?1=0 OR s.location_id=?1) AND date(s.ts,'localtime') BETWEEN ?2 AND ?3
     GROUP BY s.id ORDER BY s.ts DESC, s.id DESC LIMIT 300`).all(scope(user, q), from, to);

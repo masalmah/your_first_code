@@ -17,6 +17,8 @@ button:disabled{opacity:.5;cursor:default}
 :focus-visible{outline:3px solid #7db4f2;outline-offset:1px}
 label{display:block;font-size:14px;color:var(--muted)}
 label input,label select{margin-top:4px;color:var(--ink)}
+output{display:block}
+.check{display:flex;align-items:center;gap:10px;color:var(--ink);font-size:15px;cursor:pointer;min-height:42px}.check input{width:20px;height:20px;min-height:0;margin:0;accent-color:#1b63b8}
 .num{direction:ltr;unicode-bidi:isolate;font-variant-numeric:tabular-nums}
 .muted{color:var(--muted)}
 svg.i{width:22px;height:22px;fill:none;stroke:currentColor;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round;flex:none}
@@ -84,6 +86,7 @@ td input{width:96px;min-height:36px}
 .picker ul{position:absolute;z-index:5;inset-inline:0;top:100%;margin:4px 0 0;padding:4px;list-style:none;background:#fff;border:1px solid #b9c5d8;border-radius:8px;box-shadow:0 8px 24px #0b2a5b2b;max-height:300px;overflow:auto}
 .picker li{padding:8px 12px;border-radius:6px;cursor:pointer;display:flex;justify-content:space-between;gap:12px}
 .picker li:hover,.picker li[aria-selected=true]{background:#e4eefb}
+.sums{display:grid;grid-template-columns:auto auto;justify-content:start;gap:4px 24px;margin:14px 0 0}.sums dd{margin:0}
 .total{font-size:26px;font-weight:700}
 
 dialog{border:0;border-radius:14px;padding:22px;width:min(720px,calc(100% - 24px));max-height:90vh;overflow:auto;color:var(--ink)}

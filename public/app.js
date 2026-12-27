@@ -1,3 +1,5 @@
+import { invoice, lineAmount } from '/calc.js';
+
 // ---------- أدوات ----------
 class Raw { constructor(s) { this.s = s; } }
 const esc = (v) => String(v).replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
@@ -16,6 +18,11 @@ const qf = new Intl.NumberFormat('en-US', { maximumFractionDigits: 3 });
 const qty = (v, unit) => h`<span class="num">${qf.format((v ?? 0) / 1000)}</span>${unit && h` <span class="muted">${unit}</span>`}`;
 const money = (v) => h`<span class="num">${mf.format((v ?? 0) / 1000)}</span>`;
 const cur = () => S.settings.currency;
+const pct = (v) => h`<span class="num">${qf.format(v / 1000)}%</span>`;
+const taxed = () => S.settings.tax_on === '1';
+const maxDiscount = () => (S.settings.discount_on === '1' ? Number(S.settings.max_discount) : 0);
+/** أعمدة الضريبة والخصم تظهر عند تفعيلها، أو إن بقيت لها مبالغ من فواتير سابقة. */
+const shows = (k, ...lists) => (k.startsWith('tax') ? taxed() : maxDiscount() > 0) || lists.flat().some((r) => r[k]);
 const pad = (x) => String(x).padStart(2, '0');
 const ymd = (d) => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
 const when = (ts) => { const d = new Date(ts); return h`<span class="num">${ymd(d)} ${pad(d.getHours())}:${pad(d.getMinutes())}</span>`; };
@@ -24,8 +31,6 @@ const digits = (s) => String(s).replace(/[٠-٩]/g, (c) => c.charCodeAt(0) - 163
 const toMilli = (s) => (/^\d+(\.\d{1,3})?$/.test(digits(s)) ? Math.round(Number(digits(s)) * 1000) : NaN);
 const toQty = (s, p) => { const v = toMilli(s); return !p.fractional && v % 1000 ? NaN : v; };
 const badQty = (p) => new Error(p.fractional ? `أدخل كمية صحيحة لـ «${p.name}»، بثلاث منازل عشرية على الأكثر` : `«${p.name}» يُحسب بالعدد الصحيح (${p.unit})`);
-/** مطابقة لدالة الخادم في server/service.js */
-const lineAmount = (q, price) => (q % 1000 === 0 ? (q / 1000) * price : Math.round((q * price) / 1e4) * 10);
 /** يقرأ كميات نموذج أسماء حقوله أرقام الأصناف. */
 const readQtys = (f, items) => items.filter((i) => i.product_id in f).map((i) => {
   const v = toQty(f[i.product_id], i); if (Number.isNaN(v)) throw badQty(i);
@@ -195,7 +200,7 @@ async function dashboard(el) {
       <section class="card c3"><h2>${icon('bell')}مستوى المخزون</h2><div class="pad">${gauge(d.health)}</div></section>
       <section class="card c5 wide"><h2 class="alert">${icon('bell')}تنبيهات إعادة الطلب<a href="#alerts">عرض الكل</a></h2>${table(['الصنف', 'الموقع', 'الرصيد', 'الحد'], d.alerts.map((a) => [a.name, a.location, h`<span class="pill bad">${qty(a.qty)}</span>`, qty(a.min, a.unit)]), 'لا توجد تنبيهات حالياً')}</section>
       <section class="card c7 wide"><h2>${icon('move')}آخر الحركات<a href="#movements">عرض الكل</a></h2>${table(['التاريخ', 'النوع', 'الصنف', 'الكمية', 'الموقع'], d.recent.map((x) => [when(x.ts), pill(TYPES[x.type]), x.name, qty(x.qty, x.unit), x.location]), 'لا توجد حركات بعد')}</section>
-      ${r && h`<section class="card" style="grid-column:1/-1"><h2>${icon('receipt')}مبيعات المحلات خلال 30 يوماً (${cur()})</h2><div class="pad bars">${r.shops.map((s) => h`<span>${s.name}</span><div data-tip="${s.name}\n${s.invoices} فاتورة"><i style="width:${Math.max(0, (s.revenue / top) * 100)}%"></i></div>${money(s.revenue)}`)}</div></section>`}
+      ${r && h`<section class="card" style="grid-column:1/-1"><h2>${icon('receipt')}مبيعات المحلات خلال 30 يوماً${taxed() && ' دون الضريبة'} (${cur()})</h2><div class="pad bars">${r.shops.map((s) => h`<span>${s.name}</span><div data-tip="${s.name}\n${s.invoices} فاتورة"><i style="width:${Math.max(0, (s.revenue / top) * 100)}%"></i></div>${money(s.revenue)}`)}</div></section>`}
     </div>`);
   };
   if ($('#loc', el)) $('#loc', el).onchange = () => run(null, load);
@@ -262,23 +267,39 @@ function lineEditor(el, products, mode, initial = [], onChange = () => {}) {
 }
 
 // ---------- البيع ----------
+/** المجموع والخصم والضريبة قبل الإجمالي؛ لا يظهر إن لم يكن هناك خصم ولا ضريبة. */
+const breakdown = (s) => (s.discount > 0 || s.tax > 0) && h`<dl class="sums"><dt>المجموع</dt><dd>${money(s.gross)}</dd>
+  ${s.discount > 0 && h`<dt>الخصم</dt><dd>${money(-s.discount)}</dd>`}${[[S.settings.tax_name, s.tax - s.tax2], [S.settings.tax_name2, s.tax2]].map(([name, v]) => v > 0 && h`<dt>${name}${s.inclusive ? ' (مشمولة)' : ''}</dt><dd>${money(v)}</dd>`)}</dl>`;
 async function pos(el) {
-  const products = await api('products');
-  el.innerHTML = out(h`<section class="card" style="overflow:visible"><div class="pad"><div id="lines"></div><div class="actions" style="align-items:center"><span class="total" id="sum" style="margin-inline-end:auto"></span><button class="primary" id="pay">تسجيل البيع</button></div></div></section>`);
-  let total = 0;
-  const get = lineEditor($('#lines', el), products, 'sale', [], (l) => { total = l.reduce((a, x) => a + lineAmount(toQty(x.qty, x.p) || 0, x.p.price), 0); $('#sum', el).innerHTML = out(h`${money(total)} ${cur()}`); });
-  $('#pay', el).onclick = (e) => run(e.target, async () => { const { id } = await api('sales', 'POST', { items: get(), total }); toast(`سُجّلت الفاتورة رقم ${id}`); await pos(el); await saleDialog(id); });
+  const products = await api('products'), max = maxDiscount(), inclusive = S.settings.tax_inclusive === '1';
+  el.innerHTML = out(h`<section class="card" style="overflow:visible"><div class="pad"><div id="lines"></div>
+    <div class="bar" style="margin-top:14px" ${!max && new Raw('hidden')}><label>خصم على الفاتورة (حتى ${pct(max)})<input id="dv" inputmode="decimal" placeholder="0"></label><label>نوع الخصم<select id="dt"><option value="percent">نسبة %</option><option value="amount">مبلغ (${cur()})</option></select></label></div>
+    <div id="parts"></div><div class="actions" style="align-items:center"><span class="total" id="sum" style="margin-inline-end:auto"></span><button class="primary" id="pay">تسجيل البيع</button></div></div></section>`);
+  let inv, list = [];
+  const discount = () => { const v = $('#dv', el).value.trim(); return v ? { type: $('#dt', el).value, value: toMilli(v) } : null; };
+  const calc = () => {
+    const d = discount();
+    inv = invoice(list.map((x) => ({ qty: toQty(x.qty, x.p) || 0, price: x.p.price, rate: taxed() ? x.p.tax_rate ?? Number(S.settings.tax_rate) : 0, rate2: taxed() ? x.p.tax_rate2 ?? Number(S.settings.tax_rate2) : 0 })), d && (d.value || 0) >= 0 && !Number.isNaN(d.value) ? d : null, inclusive);
+    $('#parts', el).innerHTML = out(breakdown({ ...inv, inclusive }));
+    $('#sum', el).innerHTML = out(h`${money(inv.total)} ${cur()}`);
+  };
+  const get = lineEditor($('#lines', el), products, 'sale', [], (l) => { list = l; calc(); });
+  $('#dv', el).oninput = calc; $('#dt', el).onchange = calc;
+  $('#pay', el).onclick = (e) => run(e.target, async () => {
+    const items = get(), d = discount();
+    if (d && Number.isNaN(d.value)) throw new Error('أدخل خصماً صحيحاً');
+    const { id } = await api('sales', 'POST', { items, discount: d, total: inv.total }); toast(`سُجّلت الفاتورة رقم ${id}`); await pos(el); await saleDialog(id); });
   $('#find', el).focus();
 }
 async function saleDialog(id) {
   const s = await api(`sales/${id}`), back = s.items.reduce((a, i) => a + i.refunded, 0), can = s.items.some((i) => i.returned < i.qty);
-  open(h`<h2>${S.settings.company}</h2><p>${s.location} <span class="num">${s.phone}</span></p><p class="muted">فاتورة رقم ${n(s.id)} بتاريخ ${when(s.ts)}</p>
-    <div class="scroll"><table><thead><tr><th>الصنف</th><th>الكمية</th><th>السعر</th><th>المجموع</th>${back > 0 && h`<th>مرتجع</th>`}</tr></thead><tbody>${s.items.map((i) => h`<tr><td class="wrap">${i.name}</td><td>${qty(i.qty, i.unit)}</td><td>${money(i.price)}</td><td>${money(i.amount)}</td>${back > 0 && h`<td>${qty(i.returned)}</td>`}</tr>`)}</tbody></table></div>
-    <p class="total">${money(s.total)} ${cur()}</p>${back > 0 && h`<p>قيمة المرتجع: ${money(back)} ${cur()}</p>`}
+  open(h`<h2>${S.settings.company}</h2><p>${s.location} <span class="num">${s.phone}</span></p><p class="muted">فاتورة رقم ${n(s.id)} بتاريخ ${when(s.ts)}</p>${S.settings.tax_id && h`<p class="muted">الرقم الضريبي <span class="num">${S.settings.tax_id}</span></p>`}
+    <div class="scroll"><table><thead><tr><th>الصنف</th><th>الكمية</th><th>السعر</th><th>المجموع</th>${back > 0 && h`<th>مرتجع</th>`}</tr></thead><tbody>${s.items.map((i) => h`<tr><td class="wrap">${i.name}</td><td>${qty(i.qty, i.unit)}</td><td>${money(i.price)}</td><td>${money(i.gross)}</td>${back > 0 && h`<td>${qty(i.returned)}</td>`}</tr>`)}</tbody></table></div>
+    ${breakdown(s)}<p class="total">${money(s.total)} ${cur()}</p>${back > 0 && h`<p>قيمة المرتجع: ${money(back)} ${cur()}</p>`}
     <div class="actions noprint">${can && h`<button class="danger" id="ret">إرجاع أصناف</button>`}<button id="print">طباعة</button><button class="primary" data-close>إغلاق</button></div>`);
   $('#print').onclick = () => print();
   if (can) $('#ret').onclick = () => {
-    open(h`<h2>إرجاع من الفاتورة ${n(id)}</h2><p class="muted">تعود الكمية إلى مخزون ${s.location}.</p><form>${table(['الصنف', 'يمكن إرجاعه', 'كمية المرتجع'], s.items.filter((i) => i.returned < i.qty).map((i) => [i.name, qty(i.qty - i.returned, i.unit), h`<input name="${i.product_id}" inputmode="decimal" value="0" aria-label="مرتجع ${i.name}">`]))}
+    open(h`<h2>إرجاع من الفاتورة ${n(id)}</h2><p class="muted">تعود الكمية إلى مخزون ${s.location}، ويُحسب المبلغ المسترد بعد الخصم ومع الضريبة.</p><form>${table(['الصنف', 'يمكن إرجاعه', 'كمية المرتجع'], s.items.filter((i) => i.returned < i.qty).map((i) => [i.name, qty(i.qty - i.returned, i.unit), h`<input name="${i.product_id}" inputmode="decimal" value="0" aria-label="مرتجع ${i.name}">`]))}
       <div class="actions"><button type="button" data-close>إلغاء</button><button class="primary" type="submit">تأكيد الإرجاع</button></div></form>`);
     onSubmit($('form', dialog), async (f) => {
       const items = readQtys(f, s.items);
@@ -295,7 +316,8 @@ async function salesView(el) {
   el.innerHTML = out(h`<div class="bar">${isAdmin() && h`<label>المحل${locSelect('loc', 'كل المحلات', 'shop')}</label>`}${rangeFields(30)}</div><section class="card" id="t"></section>`);
   await filters(el, async () => {
     const rows = await api(`sales?${params(el)}`);
-    $('#t', el).innerHTML = out(h`${table(['رقم', 'التاريخ', 'المحل', 'الأصناف', `المبلغ (${cur()})`, 'المرتجع', ''], rows.map((s) => [n(s.id), when(s.ts), s.location, n(s.lines), money(s.total), s.refunded ? money(s.refunded) : '', h`<button class="small" data-id="${s.id}">عرض</button>`]), 'لا توجد فواتير في هذه الفترة')}${rows.length === 300 && h`<p class="pad muted">تظهر أحدث 300 فاتورة. ضيّق الفترة لرؤية الأقدم.</p>`}`);
+    const D = shows('discount', rows), X = shows('tax', rows), only = (r) => r.filter((c) => c !== false);
+    $('#t', el).innerHTML = out(h`${table(only(['رقم', 'التاريخ', 'المحل', 'الأصناف', `المدفوع (${cur()})`, D && 'الخصم', X && 'الضريبة', 'المرتجع', '']), rows.map((s) => only([n(s.id), when(s.ts), s.location, n(s.lines), money(s.total), D && (s.discount ? money(s.discount) : ''), X && (s.tax ? money(s.tax) : ''), s.refunded ? money(s.refunded) : '', h`<button class="small" data-id="${s.id}">عرض</button>`])), 'لا توجد فواتير في هذه الفترة')}${rows.length === 300 && h`<p class="pad muted">تظهر أحدث 300 فاتورة. ضيّق الفترة لرؤية الأقدم.</p>`}`);
   });
   $('#t', el).onclick = (e) => { if (e.target.dataset.id) run(e.target, () => saleDialog(e.target.dataset.id)); };
 }
@@ -326,19 +348,22 @@ function productForm(list, p) {
   // صنف وحدته غير قياسية، أو مضبوط بخلاف المعتاد لوحدته، يُعرض كوحدة مخصّصة
   const unit = p?.unit ?? 'قطعة', m = measureOf(unit), custom = !m || (p && Boolean(p.fractional) !== (m !== 'بالعدد'));
   const f = (name, label, value, extra = '') => h`<label>${label}<input name="${name}" value="${value}" required ${new Raw(extra)}></label>`;
+  const pair = `${p?.tax_rate ?? 'g'}/${p?.tax_rate2 ?? 'g'}`, taxKind = { 'g/g': 'general', '0/g': 'only2', 'g/0': 'only1', '0/0': 'exempt' }[pair] ?? 'own';
   open(h`<h2>${p ? 'تعديل صنف' : 'صنف جديد'}</h2><form><div class="fields">${f('name', 'اسم الصنف', p?.name)}${f('sku', 'الرمز / الباركود', p?.sku)}${f('category', 'التصنيف', p?.category, 'list="cats"')}<label>وحدة القياس<select id="unit" name="unit">${Object.entries(UNITS).map(([g, us]) => h`<optgroup label="${g}">${us.map((u) => h`<option ${!custom && u === unit && new Raw('selected')}>${u}</option>`)}</optgroup>`)}<option value="" ${custom && new Raw('selected')}>وحدة أخرى</option></select></label>
     <label class="cu">اسم الوحدة<input name="unit2" value="${custom && unit}" maxlength="30"></label><label class="cu">تقبل الكسور؟<select name="frac2"><option value="1">نعم، مثل 1.5</option><option value="0" ${custom && p && !p.fractional && new Raw('selected')}>لا، عدد صحيح فقط</option></select></label>
     ${!p && f('cost', `تكلفة الوحدة (${cur()})`, '0', 'inputmode="decimal"')}${f('price', `سعر بيع الوحدة (${cur()})`, p ? p.price / 1000 : '', 'inputmode="decimal"')}${f('min_warehouse', 'الحد الأدنى في المستودع', (p?.min_warehouse ?? 0) / 1000, 'inputmode="decimal"')}${f('min_shop', 'الحد الأدنى في كل محل', (p?.min_shop ?? 0) / 1000, 'inputmode="decimal"')}
+    <label ${!taxed() && new Raw('hidden')}>الضريبة<select id="tx" name="tax">${Object.entries({ general: `النسب العامة (${qf.format((Number(S.settings.tax_rate) + Number(S.settings.tax_rate2)) / 1000)}%)`, only2: `${S.settings.tax_name2} فقط`, only1: `${S.settings.tax_name} فقط`, exempt: 'معفى من الضريبتين', own: 'نسب خاصة' }).map(([k, t]) => h`<option value="${k}" ${k === taxKind && new Raw('selected')}>${t}</option>`)}</select></label>
+    <label class="txv">${S.settings.tax_name} %<input name="own1" inputmode="decimal" value="${(p?.tax_rate ?? 0) / 1000}"></label><label class="txv">${S.settings.tax_name2} %<input name="own2" inputmode="decimal" value="${(p?.tax_rate2 ?? 0) / 1000}"></label>
     ${p && h`<label>الحالة<select name="active"><option value="1">فعّال</option><option value="0" ${!p.active && new Raw('selected')}>موقوف</option></select></label>`}</div><datalist id="cats">${[...new Set(list.map((x) => x.category))].map((c) => h`<option value="${c}">`)}</datalist>
     <p class="muted">${p ? 'التكلفة تُحسب تلقائياً من المشتريات. ' : 'يبدأ الرصيد من صفر؛ أدخل الكميات من شاشة المشتريات. '}الحد الأدنى صفر يعني بلا تنبيه.</p>
     <div class="actions"><button type="button" data-close>إلغاء</button><button class="primary" type="submit">حفظ</button></div></form>`);
-  const swap = () => { const on = !$('#unit').value; $$('.cu', dialog).forEach((x) => { x.hidden = !on; }); $('.cu input', dialog).required = on; };
-  $('#unit').onchange = swap; swap();
+  const swap = () => { const on = !$('#unit').value; $$('.cu', dialog).forEach((x) => { x.hidden = !on; }); $('.cu input', dialog).required = on; const own = taxed() && $('#tx').value === 'own'; $$('.txv', dialog).forEach((x) => { x.hidden = !own; }); };
+  $('#unit').onchange = swap; $('#tx').onchange = swap; swap();
   onSubmit($('form', dialog), async (d) => {
     const fractional = d.unit ? measureOf(d.unit) !== 'بالعدد' : d.frac2 === '1';
-    const b = { name: d.name, category: d.category, sku: digits(d.sku), unit: d.unit || d.unit2, fractional, price: toMilli(d.price), min_warehouse: toQty(d.min_warehouse, { fractional }), min_shop: toQty(d.min_shop, { fractional }), active: d.active !== '0' };
+    const b = { name: d.name, category: d.category, sku: digits(d.sku), unit: d.unit || d.unit2, fractional, price: toMilli(d.price), min_warehouse: toQty(d.min_warehouse, { fractional }), min_shop: toQty(d.min_shop, { fractional }), tax_rate: { general: null, only1: null, only2: 0, exempt: 0, own: toMilli(d.own1) }[d.tax], tax_rate2: { general: null, only1: 0, only2: null, exempt: 0, own: toMilli(d.own2) }[d.tax], active: d.active !== '0' };
     if (!p) b.cost = toMilli(d.cost);
-    if ([b.price, b.min_warehouse, b.min_shop, b.cost ?? 0].some(Number.isNaN)) throw new Error('تحقق من الأرقام المدخلة');
+    if ([b.price, b.min_warehouse, b.min_shop, b.tax_rate ?? 0, b.tax_rate2 ?? 0, b.cost ?? 0].some(Number.isNaN)) throw new Error('تحقق من الأرقام المدخلة');
     await api(p ? `products/${p.id}` : 'products', p ? 'PUT' : 'POST', b); toast('تم الحفظ'); await render();
   });
 }
@@ -429,10 +454,12 @@ async function alertsView(el) {
 }
 async function reportsView(el) {
   el.innerHTML = out(h`<div class="bar">${isAdmin() && h`<label>المحل${locSelect('loc', 'كل المحلات', 'shop')}</label>`}${rangeFields(29)}<button id="csv" class="end">تصدير إلى Excel</button></div><section class="card" id="a"></section><section class="card" id="b"></section>`);
-  const cols = [['revenue', 'صافي المبيعات', money], ...(isAdmin() ? [['profit', 'الربح الإجمالي', money]] : [])];
+  let cols = [];
+  const pick = () => [...(shows('discount', r.shops) ? [['discount', 'الخصومات', money]] : []), ['revenue', shows('tax1', r.shops) || shows('tax2', r.shops) ? 'صافي المبيعات دون الضريبة' : 'صافي المبيعات', money], ...[['tax1', S.settings.tax_name, money], ['tax2', S.settings.tax_name2, money]].filter(([k]) => shows(k, r.shops)), ...(isAdmin() ? [['profit', 'الربح الإجمالي', (v) => money(Math.round(v / 10) * 10)]] : [])];
   let r;
   await filters(el, async () => {
     r = await api(`reports?${params(el)}`);
+    cols = pick();
     const sum = (rows, k) => rows.reduce((a, x) => a + x[k], 0);
     const block = (title, head, first, get, rows) => h`<h2>${title} (${cur()})</h2>${rows.length ? h`<div class="scroll"><table><thead><tr><th>${head}</th><th>${first}</th>${cols.map((c) => h`<th>${c[1]}</th>`)}</tr></thead><tbody>${rows.map((x) => h`<tr><td>${x.name}</td><td>${get(x)}</td>${cols.map(([k, , f]) => h`<td>${f(x[k])}</td>`)}</tr>`)}</tbody>${rows.length > 1 && h`<tfoot><tr><td colspan="2">الإجمالي</td>${cols.map(([k, , f]) => h`<td>${f(sum(rows, k))}</td>`)}</tr></tfoot>`}</table></div>` : empty('لا توجد مبيعات في هذه الفترة')}`;
     $('#a', el).innerHTML = out(block('المبيعات حسب المحل', 'المحل', 'الفواتير', (x) => n(x.invoices), r.shops)); $('#b', el).innerHTML = out(block('المبيعات حسب الصنف', 'الصنف', 'الكمية', (x) => qty(x.qty, x.unit), r.products));
@@ -445,14 +472,27 @@ const CURRENCIES = ['دينار أردني', 'شيكل', 'دولار أمريك�
 async function settingsView(el) {
   const shops = isAdmin() ? await api('shops') : [];
   el.innerHTML = out(h`${isAdmin() && h`<section class="card"><h2>بيانات الشركة</h2><form id="co" class="pad"><div class="fields"><label>اسم الشركة<input name="company" value="${S.settings.company}" required></label><label>العملة<select id="cur" name="currency">${CURRENCIES.map((c) => h`<option ${c === cur() && new Raw('selected')}>${c}</option>`)}<option value="" ${!CURRENCIES.includes(cur()) && new Raw('selected')}>عملة أخرى</option></select></label>
-      <label id="other">اسم العملة<input name="other" value="${!CURRENCIES.includes(cur()) && cur()}" maxlength="30"></label></div><p class="muted">تغيير العملة يغيّر الاسم المعروض فقط، ولا يحوّل الأسعار المسجّلة.</p><div class="actions"><button class="primary" type="submit">حفظ</button></div></form></section>
+      <label id="other">اسم العملة<input name="other" value="${!CURRENCIES.includes(cur()) && cur()}" maxlength="30"></label>
+      </div><h3 style="margin-top:16px"><label class="check"><input type="checkbox" id="tax_on" name="tax_on" ${taxed() && new Raw('checked')}>تطبيق الضريبة على الفواتير</label></h3><div class="fields" data-if="tax_on">
+      ${[['', 'الأولى'], ['2', 'الثانية']].map(([k, t]) => h`<label>الضريبة ${t}<input name="tax_name${k}" value="${S.settings[`tax_name${k}`]}" maxlength="40" required></label><label>نسبتها %<input name="tax_rate${k}" inputmode="decimal" value="${S.settings[`tax_rate${k}`] / 1000}" required></label>`)}
+      <label>المجموع<output id="taxsum" class="total"></output></label><label>أسعار البيع<select name="tax_inclusive"><option value="1">شاملة الضريبة</option><option value="0" ${S.settings.tax_inclusive === '0' && new Raw('selected')}>تُضاف الضريبة عليها</option></select></label>
+      <label>الرقم الضريبي (اختياري)<input name="tax_id" value="${S.settings.tax_id}" maxlength="40"></label></div><h3 style="margin-top:16px"><label class="check"><input type="checkbox" id="discount_on" name="discount_on" ${S.settings.discount_on === '1' && new Raw('checked')}>السماح بالخصومات</label></h3><div class="fields" data-if="discount_on">
+      <label>أقصى خصم مسموح للمحلات %<input name="max_discount" inputmode="decimal" value="${S.settings.max_discount / 1000}" required></label></div><p class="muted" style="margin-top:12px">التغيير يسري على الفواتير الجديدة فقط. تغيير العملة يغيّر الاسم المعروض فقط، ولا يحوّل الأسعار المسجّلة.</p><div class="actions"><button class="primary" type="submit">حفظ</button></div></form></section>
     <section class="card" id="sh"><h2>المحلات وحساباتها</h2>${table(['المحل', 'الهاتف', 'اسم المستخدم', 'الحساب', ''], shops.map((s) => [s.name, h`<span class="num">${s.phone}</span>`, h`<span class="num">${s.username}</span>`, pill(s.enabled ? ['مفعّل', 'good'] : ['بلا كلمة مرور', 'warn']), h`<button class="small" data-id="${s.id}">تعديل</button>`]))}</section>`}
     <section class="card"><h2>تغيير كلمة المرور</h2><form id="pw" class="pad"><div class="fields"><label>الحالية<input name="current" type="password" autocomplete="current-password" required></label><label>الجديدة (8 أحرف على الأقل)<input name="password" type="password" autocomplete="new-password" minlength="8" required></label></div><div class="actions"><button class="primary" type="submit">تغيير</button></div></form></section>`);
   onSubmit($('#pw', el), async (f) => { await api('password', 'POST', f); login(); toast('تغيّرت كلمة المرور، سجّل الدخول من جديد'); });
   if (!isAdmin()) return;
   const other = () => { const on = !$('#cur', el).value; $('#other', el).hidden = !on; $('#other input', el).required = on; };
   $('#cur', el).onchange = other; other();
-  onSubmit($('#co', el), async (f) => { await api('settings', 'PUT', { company: f.company, currency: f.currency || f.other }); toast('تم الحفظ'); await render(); });
+  const sum = () => { const v = toMilli($('[name=tax_rate]', el).value) + toMilli($('[name=tax_rate2]', el).value); $('#taxsum', el).innerHTML = out(Number.isNaN(v) ? '' : pct(v)); };
+  $$('[name^=tax_rate]', el).forEach((i) => { i.oninput = sum; }); sum();
+  const toggle = () => $$('[data-if]', el).forEach((x) => { x.hidden = !$(`#${x.dataset.if}`, el).checked; });
+  $$('.check input', el).forEach((c) => { c.onchange = toggle; }); toggle();
+  onSubmit($('#co', el), async (f) => { 
+    const tax_rate = toMilli(f.tax_rate), tax_rate2 = toMilli(f.tax_rate2), max_discount = toMilli(f.max_discount);
+    if ([tax_rate, tax_rate2, max_discount].some((v) => !(v <= 1e5))) throw new Error('أدخل نسبة بين 0 و 100');
+    await api('settings', 'PUT', { company: f.company, currency: f.currency || f.other, tax_id: f.tax_id, tax_on: Boolean(f.tax_on), discount_on: Boolean(f.discount_on), tax_name: f.tax_name, tax_name2: f.tax_name2, tax_rate, tax_rate2, tax_inclusive: f.tax_inclusive === '1', max_discount });
+    toast('تم الحفظ'); await render(); });
   $('#sh', el).onclick = (e) => {
     const s = shops.find((x) => x.id === Number(e.target.dataset.id)); if (!s) return;
     open(h`<h2>${s.name}</h2><form><div class="fields"><label>اسم المحل<input name="name" value="${s.name}" required></label><label>الهاتف<input name="phone" value="${s.phone}"></label><label>كلمة مرور جديدة لـ ${s.username}<input name="password" type="password" minlength="8" autocomplete="new-password" placeholder="${s.enabled ? 'اتركها فارغة للإبقاء عليها' : '8 أحرف على الأقل'}"></label></div><div class="actions"><button type="button" data-close>إلغاء</button><button class="primary" type="submit">حفظ</button></div></form>`);

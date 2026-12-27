@@ -29,6 +29,7 @@ export const DEMO_PASSWORD = 'demo1234';
 export function demo(db) {
   if (!init(db, DEMO_PASSWORD)) return;
   db.prepare("UPDATE users SET pass=? WHERE role='shop'").run(hashPassword(DEMO_PASSWORD));
+  svc.saveSettings(db, { company: 'نظام إدارة المخزون', currency: 'دولار أمريكي', tax_id: '', tax_on: true, discount_on: true, tax_name: 'ضريبة الولاية', tax_rate: 10500, tax_name2: 'ضريبة البلدية', tax_rate2: 1000, tax_inclusive: false, max_discount: 10000 });
   let s = 7;
   const rnd = (a, b) => { s = (s * 48271) % 2147483647; return a + (s % (b - a + 1)); };
   const admin = db.prepare("SELECT * FROM users WHERE role='admin'").get();
@@ -41,11 +42,12 @@ export function demo(db) {
     ['مساحات زجاج', 'إكسسوارات', 'زوج', 3, 6], ['معطر سيارة', 'إكسسوارات', 'قطعة', 0.75, 1.75],
     ['زيت محرك سائب', 'زيوت', 'لتر', 3.2, 5.25, true], ['شحم', 'زيوت', 'كيلوغرام', 2.4, 4.5, true], ['خرطوم مياه', 'تبريد', 'متر', 1.1, 2.25, true],
   ].forEach(([name, category, unit, cost, price, fractional = false], i) => svc.createProduct(db, {
-    sku: String(62510000 + i), name, category, unit, cost: cost * 1000, price: price * 1000, fractional, min_warehouse: 120000, min_shop: 8000,
+    sku: String(62510000 + i), name, category, unit, cost: cost * 1000, price: price * 1000, fractional, min_warehouse: 60000, min_shop: 8000,
   }));
   const products = db.prepare('SELECT id, fractional FROM products').all();
   const ids = products.map((p) => p.id);
   const all = (o) => svc.getOrder(db, admin, o).items;
+  const held = (loc, pid) => db.prepare('SELECT qty FROM stock WHERE location_id=? AND product_id=?').get(loc, pid)?.qty ?? 0;
   const DAYS = 140;
   for (let d = DAYS; d >= 0; d--) {
     const at = (h) => {
@@ -53,25 +55,29 @@ export function demo(db) {
       if (d) { t.setDate(t.getDate() - d); t.setHours(h, rnd(0, 59), 0, 0); } else t.setMinutes(t.getMinutes() - (30 - h));
       return t.toISOString();
     };
-    if (d % 30 === 20) svc.purchase(db, admin, { supplier: rnd(0, 1) ? 'شركة التوريدات الأولى' : 'مؤسسة قطع الغيار', items: ids.map((product_id) => ({ product_id, qty: rnd(330, 520) * 1000, cost: db.prepare('SELECT cost FROM products WHERE id=?').get(product_id).cost })) }, at(8));
+    if (d % 30 === 20) svc.purchase(db, admin, { supplier: rnd(0, 1) ? 'شركة التوريدات الأولى' : 'مؤسسة قطع الغيار', items: ids.map((product_id) => ({ product_id, qty: rnd(150, 290) * 1000, cost: db.prepare('SELECT cost FROM products WHERE id=?').get(product_id).cost })) }, at(8));
     for (const [n, u] of shops.entries()) {
       if (d % 10 === 0 && d) {
-        const { id } = svc.createOrder(db, u, { items: ids.map((product_id) => ({ product_id, qty: rnd(8, 16) * 1000 })) }, at(9));
-        const have = all(id).map((i) => ({ product_id: i.product_id, qty: Math.min(i.requested, i.available) }));
-        if (have.some((i) => i.qty)) {
-          svc.shipOrder(db, admin, id, { items: have }, at(10));
-          svc.receiveOrder(db, u, id, { items: have }, at(12));
-        } else svc.closeOrder(db, admin, id);
+        // يطلب المحل ما نقص فقط، ليعود إلى رصيد مناسب
+        const need = ids.map((product_id) => ({ product_id, qty: Math.ceil((rnd(16, 26) * 1000 - held(u.location_id, product_id)) / 1000) * 1000 })).filter((i) => i.qty > 3000);
+        if (need.length) {
+          const { id } = svc.createOrder(db, u, { items: need }, at(9));
+          const have = all(id).map((i) => ({ product_id: i.product_id, qty: Math.min(i.requested, i.available) }));
+          if (have.some((i) => i.qty)) {
+            svc.shipOrder(db, admin, id, { items: have }, at(10));
+            svc.receiveOrder(db, u, id, { items: have }, at(12));
+          } else svc.closeOrder(db, admin, id);
+        }
       }
       for (let k = rnd(1, 3) + (n < 3 ? 1 : 0); k > 0; k--) {
         const { id: pid, fractional } = products[rnd(0, products.length - 1)];
-        const q = db.prepare('SELECT qty FROM stock WHERE location_id=? AND product_id=?').get(u.location_id, pid)?.qty ?? 0;
+        const q = held(u.location_id, pid);
         const qty = Math.min(q, fractional ? rnd(5, 140) * 50 : rnd(1, 7) * 1000);
-        if (qty) svc.sell(db, u, { items: [{ product_id: pid, qty }] }, at(rnd(13, 20)));
+        if (qty) svc.sell(db, u, { items: [{ product_id: pid, qty }], discount: rnd(1, 6) === 1 ? { type: 'percent', value: 5000 } : null }, at(rnd(13, 20)));
       }
     }
   }
   svc.createOrder(db, shops[1], { note: 'مطلوب قبل نهاية الأسبوع', items: ids.slice(0, 4).map((product_id) => ({ product_id, qty: 12000 })) });
   const { id } = svc.createOrder(db, shops[0], { items: ids.slice(4, 7).map((product_id) => ({ product_id, qty: 10000 })) });
-  svc.shipOrder(db, admin, id, { items: all(id).map((i) => ({ product_id: i.product_id, qty: 10000 })) });
+  svc.shipOrder(db, admin, id, { items: all(id).map((i) => ({ product_id: i.product_id, qty: Math.min(i.requested, i.available) })) });
 }

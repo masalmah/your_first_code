@@ -2,6 +2,7 @@ import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { openDb } from '../server/db.js';
 import { createApp } from '../server/app.js';
+import { invoice } from '../public/calc.js';
 import { init, demo } from '../server/seed.js';
 
 let db, server, base, admin, shop1, shop2;
@@ -117,6 +118,95 @@ test('الدخول: الحساب بلا كلمة مرور مغلق، والمح�
   assert.equal((await client()('POST', 'login', { username: 'shop9', password: '' })).status, 401);
   for (let i = 0; i < 10; i++) await client()('POST', 'login', { username: 'shop8', password: 'x' });
   assert.equal((await client()('POST', 'login', { username: 'shop8', password: 'x' })).status, 429);
+});
+
+const setTax = async (tax_rate, tax_inclusive, max_discount = 20000, extra = {}) => assert.equal((await admin('PUT', 'settings', { company: 'س', currency: 'دينار', tax_id: '', tax_on: true, discount_on: true, tax_name: 'أ', tax_name2: 'ب', tax_rate, tax_rate2: 0, tax_inclusive, max_discount, ...extra })).status, 200);
+
+test('ضريبة مضافة مع خصم ونسبة خاصة وإعفاء، والمرتجع يعيد المدفوع بالضبط', async () => {
+  await setTax(16000, false);
+  const a = await newProduct('T1', { price: 10000 }), b = await newProduct('T2', { price: 10000, tax_rate: 0 }), c = await newProduct('T3', { price: 10000, tax_rate: 5000 });
+  for (const id of [a, b, c]) await supply(shop2, id, 3000);
+  const items = [a, b, c].map((product_id) => ({ product_id, qty: 3000 }));
+  // 90 - 10% = 81؛ لكل صنف 27؛ الضريبة 4.32 + 0 + 1.35
+  const { id, total } = (await shop2('POST', 'sales', { items, discount: { type: 'percent', value: 10000 } })).body;
+  assert.equal(total, 86670);
+  const s = (await shop2('GET', `sales/${id}`)).body;
+  assert.deepEqual([s.gross, s.discount, s.tax], [90000, 9000, 5670]);
+  const row = async () => (await admin('GET', 'reports')).body.products.find((p) => p.id === a);
+  let r = await row();
+  assert.deepEqual([r.discount, r.revenue, r.tax1, r.profit], [3000, 27000, 4320, 24000]);
+  for (let i = 0; i < 3; i++) assert.equal((await shop2('POST', `sales/${id}/return`, { items: [{ product_id: a, qty: 1000 }] })).status, 200);
+  r = await row();
+  assert.deepEqual([r.discount, r.revenue, r.tax1, r.profit], [0, 0, 0, 0]);
+  assert.equal((await shop2('GET', `sales/${id}`)).body.items.find((i) => i.product_id === a).refunded, 31320);
+});
+
+test('ضريبة مشمولة: الزبون يدفع السعر المعلن والربح دون الضريبة', async () => {
+  await setTax(16000, true);
+  const id = await newProduct('T4', { price: 11600 });
+  await supply(shop1, id, 1000);
+  const s = (await shop1('POST', 'sales', { items: [{ product_id: id, qty: 1000 }], total: 11600 })).body;
+  assert.equal((await shop1('GET', `sales/${s.id}`)).body.tax, 1600);
+  const r = (await admin('GET', 'reports')).body.products.find((p) => p.id === id);
+  assert.deepEqual([r.revenue, r.profit], [10000, 9000]);
+});
+
+test('حدود الخصم', async () => {
+  await setTax(0, true, 20000);
+  const id = await newProduct('T5', { price: 10000 });
+  await supply(shop1, id, 5000);
+  const sell = async (type, value) => shop1('POST', 'sales', { items: [{ product_id: id, qty: 1000 }], discount: { type, value } });
+  assert.equal((await sell('percent', 20001)).status, 400);
+  assert.equal((await sell('amount', 2001)).status, 400);
+  assert.equal((await sell('amount', -1)).status, 400);
+  assert.equal((await sell('x', 1)).status, 400);
+  assert.equal((await sell('amount', 2000)).body.total, 8000);
+  assert.equal((await sell('percent', 20000)).body.total, 8000);
+});
+
+test('الضريبة والخصومات اختيارية: عند إيقافها يُباع بالسعر كما هو', async () => {
+  const id = await newProduct('T6', { price: 10000, tax_rate: 5000 });
+  await supply(shop1, id, 5000);
+  const items = [{ product_id: id, qty: 1000 }];
+  await setTax(16000, false, 20000, { tax_on: false, discount_on: false });
+  assert.equal((await shop1('POST', 'sales', { items })).body.total, 10000);
+  assert.equal((await shop1('POST', 'sales', { items, discount: { type: 'percent', value: 1000 } })).status, 400);
+  await setTax(16000, false, 20000, { tax_on: false });
+  assert.equal((await shop1('POST', 'sales', { items, discount: { type: 'percent', value: 10000 } })).body.total, 9000);
+  await setTax(16000, false, 20000, { discount_on: false });
+  assert.equal((await shop1('POST', 'sales', { items })).body.total, 10500);
+  await setTax(0, false, 0, { tax_on: false, discount_on: false });
+});
+
+test('ضريبة ولاية 10.5% وبلدية 1%', async () => {
+  await setTax(10500, false, 0, { tax_rate2: 1000 });
+  const a = await newProduct('P1', { price: 100000 }), food = await newProduct('P2', { price: 100000, tax_rate: 0 }), free = await newProduct('P3', { price: 100000, tax_rate: 0, tax_rate2: 0 });
+  for (const id of [a, food, free]) await supply(shop1, id, 1000);
+  const one = async (id) => { const s = (await shop1('POST', 'sales', { items: [{ product_id: id, qty: 1000 }] })).body.id; return (await shop1('GET', `sales/${s}`)).body; };
+  const s = await one(a);
+  assert.deepEqual([s.total, s.tax - s.tax2, s.tax2], [111500, 10500, 1000]);
+  assert.equal((await one(food)).total, 101000);
+  assert.equal((await one(free)).total, 100000);
+  const r = (await admin('GET', 'reports')).body.products.find((p) => p.id === a);
+  assert.deepEqual([r.revenue, r.tax1, r.tax2], [100000, 10500, 1000]);
+  await setTax(0, false, 0, { tax_on: false, discount_on: false });
+  // عشرة بنود بـ 0.40: البلدية 0.04 على الفاتورة، ولو قُرّبت لكل بند لصارت صفراً
+  const v = invoice(Array(10).fill({ qty: 1000, price: 400, rate: 10500, rate2: 1000 }), null, false);
+  assert.deepEqual([v.tax - v.tax2, v.tax2, v.total], [420, 40, 4460]);
+  const inc = invoice([{ qty: 1000, price: 111500, rate: 10500, rate2: 1000 }], null, true);
+  assert.deepEqual([inc.total, inc.tax - inc.tax2, inc.tax2], [111500, 10500, 1000]);
+});
+
+test('مجموع البنود يساوي الفاتورة دائماً ولا قيمة سالبة', () => {
+  let s = 1;
+  const rnd = (n) => { s = (s * 48271) % 2147483647; return s % n; };
+  for (let k = 0; k < 5000; k++) {
+    const lines = Array.from({ length: 1 + rnd(6) }, () => ({ qty: 1 + rnd(5000), price: rnd(20000), rate: [0, 5000, 10500][rnd(3)], rate2: [0, 1000][rnd(2)] }));
+    const v = invoice(lines, { type: k % 2 ? 'percent' : 'amount', value: rnd(1e5) }, k % 3 === 0);
+    const sum = (f) => v.rows.reduce((a, r) => a + r[f], 0);
+    assert.deepEqual([sum('gross'), sum('discount'), sum('tax'), sum('tax2'), sum('amount')], [v.gross, v.discount, v.tax, v.tax2, v.total]);
+    for (const r of v.rows) assert.ok(r.discount >= 0 && r.amount >= 0 && r.tax >= 0 && Object.values(r).every(Number.isInteger));
+  }
 });
 
 test('بيانات العرض التجريبي متسقة', () => {
