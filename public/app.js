@@ -141,6 +141,8 @@ window.addEventListener('hashchange', render);
 const MONTHS = ['يناير', 'فبراير', 'مارس', 'أبريل', 'مايو', 'يونيو', 'يوليو', 'أغسطس', 'سبتمبر', 'أكتوبر', 'نوفمبر', 'ديسمبر'];
 const PALETTE = ['#257de0', '#f47230', '#00b894', '#f2a600', '#ee7fac'];
 function niceMax(v) { const p = 10 ** Math.floor(Math.log10(Math.max(v, 4))); return [1, 2, 4, 5, 8, 10].find((k) => k * p >= v) * p; }
+const cf = new Intl.NumberFormat('en-US', { notation: 'compact', maximumFractionDigits: 1 });
+const short = (v) => (v < 10000 ? nf : cf).format(v);
 function monthChart(months) {
   const W = 520, H = 240, L = 60, B = 28, T = 22, max = niceMax(Math.max(4, ...months.flatMap((m) => [m.incoming, m.outgoing])));
   const y = (v) => T + (H - B - T) * (1 - Math.max(0, v) / max), slot = (W - L) / months.length, bw = 22;
@@ -148,11 +150,11 @@ function monthChart(months) {
   const last = months.length - 1;
   return h`<div class="legend"><span><i style="background:${PALETTE[0]}"></i>وارد</span><span><i style="background:${PALETTE[1]}"></i>منصرف</span></div>
   <svg class="chart" viewBox="0 0 ${W} ${H}" role="img" aria-label="قيمة الوارد والمنصرف خلال آخر ستة أشهر">
-  ${[0, 0.25, 0.5, 0.75, 1].map((f) => h`<line x1="${L}" x2="${W}" y1="${y(max * f)}" y2="${y(max * f)}" stroke="#dde4ef"/><text x="${L - 8}" y="${y(max * f) + 4}" text-anchor="end">${nf.format(max * f)}</text>`)}
+  ${[0, 0.25, 0.5, 0.75, 1].map((f) => h`<line x1="${L}" x2="${W}" y1="${y(max * f)}" y2="${y(max * f)}" stroke="#dde4ef"/><text x="${L - 8}" y="${y(max * f) + 4}" text-anchor="end">${short(max * f)}</text>`)}
   ${months.map((m, i) => { const cx = L + slot * (i + 0.5), name = MONTHS[Number(m.month.slice(5)) - 1];
     return h`<g data-tip="${name} ${m.month.slice(0, 4)}\nوارد: ${nf.format(m.incoming)}\nمنصرف: ${nf.format(m.outgoing)}"><rect x="${cx - slot / 2}" y="${T}" width="${slot}" height="${H - T}" fill="transparent"/>
     ${col(cx - bw - 1, m.incoming, PALETTE[0])}${col(cx + 1, m.outgoing, PALETTE[1])}<text x="${cx}" y="${H - 8}" text-anchor="middle">${name}</text>
-    ${i === last && h`<text class="v" x="${cx - 3}" y="${y(m.incoming) - 5}" text-anchor="end">${nf.format(m.incoming)}</text><text class="v" x="${cx + 3}" y="${y(m.outgoing) - 5}">${nf.format(m.outgoing)}</text>`}</g>`; })}</svg>`;
+    ${i === last && h`<text class="v" x="${cx - 3}" y="${y(m.incoming) - 5}" text-anchor="end">${short(m.incoming)}</text><text class="v" x="${cx + 3}" y="${y(m.outgoing) - 5}">${short(m.outgoing)}</text>`}</g>`; })}</svg>`;
 }
 function donut(cats) {
   const list = cats.length > 5 ? [...cats.slice(0, 4), { category: 'أخرى', n: cats.slice(4).reduce((a, c) => a + c.n, 0) }] : cats;
