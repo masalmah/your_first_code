@@ -1,0 +1,29 @@
+# إعداد النشر على Render. الشرح في README.md
+services:
+  - type: web
+    name: inventory
+    runtime: node
+    plan: 0.5c-512mb # القرص الدائم يتطلب خطة مدفوعة
+    region: virginia # لا يمكن تغييرها بعد الإنشاء
+    buildCommand: node --version # لا توجد مكتبات لتثبيتها
+    startCommand: node server/index.js
+    healthCheckPath: /
+    disk:
+      name: inventory-data
+      mountPath: /var/data
+      sizeGB: 1 # يمكن زيادته لاحقاً ولا يمكن إنقاصه
+    envVars:
+      - key: NODE_VERSION
+        value: "22"
+      - key: HOST
+        value: 0.0.0.0
+      - key: PORT
+        value: "10000"
+      - key: DB_PATH
+        value: /var/data/inventory.db
+      - key: SECURE_COOKIE
+        value: "1"
+      - key: TZ
+        value: America/Puerto_Rico
+      - key: ADMIN_PASSWORD
+        generateValue: true
