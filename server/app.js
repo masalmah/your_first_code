@@ -1,5 +1,7 @@
 import { createServer } from 'node:http';
-import { readFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import * as svc from './service.js';
 import * as query from './queries.js';
 import { checkPassword, createSession, endSession, sessionUser, setPassword } from './auth.js';
@@ -18,7 +20,17 @@ function password(v) {
   return v;
 }
 
+/** نسخة كاملة ومتسقة من القاعدة والتطبيق يعمل. */
+function snapshot(db) {
+  const dir = mkdtempSync(join(tmpdir(), 'inventory-'));
+  try {
+    db.prepare('VACUUM INTO ?').run(join(dir, 'b.db'));
+    return readFileSync(join(dir, 'b.db'));
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+}
+
 const routes = [
+  ['GET', '/api/backup', 'admin', ({ db }) => snapshot(db)],
   ['GET', '/api/me', 'any', ({ db, user }) => ({
     user, settings: svc.settings(db), waiting: query.waiting(db, user),
     locations: db.prepare('SELECT id, name, kind FROM locations WHERE ?1 OR id=?2 ORDER BY id').all(user.role === 'admin' ? 1 : 0, user.location_id),
@@ -129,7 +141,11 @@ export function createApp(db, { secureCookie = false } = {}) {
       const user = sessionUser(db, token);
       if (!user) throw new AppError('سجّل الدخول أولاً', 401);
       if (route.role !== 'any' && route.role !== user.role) throw new AppError('لا تملك صلاحية هذا الإجراء', 403);
-      send(200, route.handler({ db, user, body, q: url.searchParams, id: Number(route.re.exec(path)[1]) }));
+      const result = route.handler({ db, user, body, q: url.searchParams, id: Number(route.re.exec(path)[1]) });
+      if (!Buffer.isBuffer(result)) return send(200, result);
+      const name = `inventory-${new Date().toISOString().slice(0, 10)}.db`;
+      res.writeHead(200, { ...headers, 'Content-Type': 'application/octet-stream', 'Content-Disposition': `attachment; filename="${name}"` });
+      res.end(result);
     } catch (e) {
       if (!(e instanceof AppError)) console.error(e);
       send(e.status || 500, { error: e instanceof AppError ? e.message : 'حدث خطأ في الخادم' });

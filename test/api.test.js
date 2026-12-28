@@ -1,5 +1,8 @@
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { openDb } from '../server/db.js';
 import { createApp } from '../server/app.js';
 import { invoice } from '../public/calc.js';
@@ -103,6 +106,20 @@ test('الجرد يسجّل الفرق، والأرصدة تساوي مجموع 
   assert.equal((await admin('POST', 'adjust', { location_id: 2, product_id: id, counted: 6000, note: 'تلف' })).body.diff, -2000);
   const bad = db.prepare(`SELECT s.* FROM stock s WHERE s.qty <> (SELECT COALESCE(SUM(qty),0) FROM movements m WHERE m.location_id=s.location_id AND m.product_id=s.product_id)`).all();
   assert.deepEqual(bad, []);
+});
+
+test('النسخة الاحتياطية للمدير فقط، وقابلة للفتح وكاملة', async () => {
+  assert.equal((await shop1('GET', 'backup')).status, 403);
+  const { cookie } = await client()('POST', 'login', { username: 'admin', password: 'admin-pass' });
+  const r = await fetch(`${base}/api/backup`, { headers: { cookie } });
+  assert.match(r.headers.get('content-disposition'), /attachment/);
+  const dir = mkdtempSync(join(tmpdir(), 'bk-')), file = join(dir, 'b.db');
+  writeFileSync(file, Buffer.from(await r.arrayBuffer()));
+  const copy = openDb(file), count = (d) => d.prepare('SELECT COUNT(*) n FROM movements').get().n;
+  assert.ok(count(db) > 0);
+  assert.equal(count(copy), count(db));
+  copy.close();
+  rmSync(dir, { recursive: true });
 });
 
 test('يرفض المدخلات غير الصالحة', async () => {
